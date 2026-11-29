@@ -75,8 +75,8 @@ jobs:
             npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
             echo "::notice::Using the NPM_TOKEN secret for npm authentication."
           else
-            echo "::notice::NPM_TOKEN is not set; installing npm >= 11.5 for Trusted Publishing (OIDC)."
-            npm install --global 'npm@^11.5.0'
+            echo "::notice::NPM_TOKEN is not set; installing npm >= 11.5.1 for Trusted Publishing (OIDC)."
+            npm install --global 'npm@^11.5.1'
           fi
 
       - name: Check whether this version is already on npm
