@@ -1,0 +1,855 @@
+import { resolve as resolvePath, isAbsolute } from 'node:path'
+import { createInterface } from 'node:readline'
+import z from '@deepseek-ai/schemastery'
+import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import {
+  findModelOption,
+  findReasoningOption,
+  modelFromOption,
+  optionValues,
+  resolveCatalogModel,
+  resolveDefaultAlias,
+} from './model-catalog.js'
+
+export const name = 'llm-antigravity'
+export const inject = ['llm', 'subprocess']
+
+const PROVIDER = 'antigravity'
+const DEFAULT_MODEL = 'gemini-4-neon-high'
+const ACP_PROTOCOL_VERSION = 1
+const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
+const MAX_DIAGNOSTIC_CHARS = 2048
+const DEFAULT_CONFIG = Object.freeze({
+  executable: 'agy',
+  cwd: '',
+  model: DEFAULT_MODEL,
+  authMethod: '',
+  requestTimeoutMs: 180000,
+  shutdownGraceMs: 5000,
+  modelsCacheMs: 300000,
+})
+
+/** Settings exposed in DSH's generated provider form. */
+export const Config = z.object({
+  executable: z.string().default(DEFAULT_CONFIG.executable).volatile(),
+  cwd: z.string().default(DEFAULT_CONFIG.cwd).volatile(),
+  model: z.string().min(1).default(DEFAULT_CONFIG.model).volatile(),
+  authMethod: z.string().default(DEFAULT_CONFIG.authMethod).volatile(),
+  requestTimeoutMs: z.number().step(1).min(1000).max(2147483647).default(DEFAULT_CONFIG.requestTimeoutMs).volatile(),
+  shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
+  modelsCacheMs: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_CONFIG.modelsCacheMs).volatile(),
+}).i18n({
+  en: {
+    executable: 'agy command or full executable path available to the DSH Host.',
+    cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
+    model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
+    authMethod: 'Optional ACP authenticate method id. Leave blank unless required; the id must be advertised by the current ACP server. Authenticate the agy account outside DSH.',
+    requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
+    shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
+    modelsCacheMs: 'Model catalog cache duration in milliseconds. Set to 0 to disable caching.',
+  },
+  zh: {
+    executable: 'DSH Host 可执行的 agy 命令或程序完整路径。',
+    cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
+    model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
+    authMethod: '可选的 ACP authenticate 方法 ID。除非服务端要求，否则留空；ID 必须由当前 ACP 服务端公布。agy 账号需在 DSH 外完成认证。',
+    requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
+    shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
+    modelsCacheMs: '模型目录缓存时长，单位为毫秒；设为 0 可禁用缓存。',
+  },
+})
+
+function unwrapConfigValue(value) {
+  if (value && typeof value === 'object' && typeof value.get === 'function') {
+    try { return value.get() } catch {}
+  }
+  return value
+}
+
+function normaliseConfig(input) {
+  const raw = input && typeof input === 'object' ? input : {}
+  const positiveInteger = (value, fallback, minimum) => {
+    const number = Number(value)
+    return Number.isFinite(number) && number >= minimum ? Math.floor(number) : fallback
+  }
+  const executable = unwrapConfigValue(raw.executable)
+  const cwd = unwrapConfigValue(raw.cwd)
+  const model = unwrapConfigValue(raw.model)
+  const authMethod = unwrapConfigValue(raw.authMethod)
+  const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
+  const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
+  const modelsCacheMs = unwrapConfigValue(raw.modelsCacheMs)
+  return {
+    executable: typeof executable === 'string' && executable.trim().length > 0
+      ? executable.trim() : DEFAULT_CONFIG.executable,
+    cwd: typeof cwd === 'string' ? cwd : DEFAULT_CONFIG.cwd,
+    model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : DEFAULT_CONFIG.model,
+    authMethod: typeof authMethod === 'string' ? authMethod.trim() : DEFAULT_CONFIG.authMethod,
+    requestTimeoutMs: positiveInteger(requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 1000),
+    shutdownGraceMs: positiveInteger(shutdownGraceMs, DEFAULT_CONFIG.shutdownGraceMs, 100),
+    modelsCacheMs: positiveInteger(modelsCacheMs, DEFAULT_CONFIG.modelsCacheMs, 0),
+  }
+}
+
+class AcpRpcError extends Error {
+  constructor(message, code, data) {
+    super(message)
+    this.name = 'AcpRpcError'
+    this.rpcCode = code
+    this.data = data
+  }
+}
+
+class AsyncQueue {
+  constructor() {
+    this.items = []
+    this.waiters = []
+    this.closed = false
+  }
+
+  push(item) {
+    if (this.closed) return
+    const waiter = this.waiters.shift()
+    if (waiter) waiter.resolve(item)
+    else this.items.push(item)
+  }
+
+  shift() {
+    if (this.items.length > 0) return Promise.resolve(this.items.shift())
+    if (this.closed) return Promise.resolve({ kind: 'closed' })
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }))
+  }
+
+  close(error) {
+    if (this.closed) return
+    this.closed = true
+    for (const waiter of this.waiters.splice(0)) {
+      if (error) waiter.reject(error)
+      else waiter.resolve({ kind: 'closed' })
+    }
+  }
+}
+
+function textOfContent(content) {
+  if (!Array.isArray(content)) return ''
+  return content.map(block => {
+    if (!block || typeof block !== 'object') return ''
+    if (block.type === 'text' || block.type === 'reasoning') return String(block.text ?? '')
+    if (block.type === 'tool-call') {
+      return `[tool call ${String(block.name ?? 'unknown')}] ${String(block.arguments ?? '')}`
+    }
+    if (block.type === 'tool-addition') return `[tool added ${String(block.toolName ?? '')}]`
+    if (block.type === 'tool-removal') return `[tool removed ${String(block.toolName ?? '')}]`
+    if (block.type === 'image') return '[image attachment]'
+    if (block.type === 'file') return '[file attachment]'
+    try { return JSON.stringify(block) } catch { return '[unserializable content]' }
+  }).filter(Boolean).join('\n')
+}
+
+function promptText(options) {
+  const sections = []
+  if (typeof options.system === 'string' && options.system.length > 0) {
+    sections.push(`<system>\n${options.system}\n</system>`)
+  }
+  for (const message of options.messages ?? []) {
+    const role = typeof message?.role === 'string' ? message.role : 'message'
+    const text = textOfContent(message?.content)
+    if (text.length > 0) sections.push(`<${role}>\n${text}\n</${role}>`)
+  }
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    const tools = options.tools.map(tool => {
+      const schema = (() => {
+        try { return JSON.stringify(tool.parameters) } catch { return '{}' }
+      })()
+      return `${tool.name}: ${tool.description}\nparameters: ${schema}`
+    }).join('\n')
+    sections.push(`<available-tools>\n${tools}\n</available-tools>`)
+  }
+  sections.push('Respond to the latest user message. The surrounding role sections are conversation history.')
+  return sections.join('\n\n')
+}
+
+function resolvedCwd(config) {
+  const configured = typeof config.cwd === 'string' ? config.cwd.trim() : ''
+  const candidate = configured.length > 0 ? configured : process.cwd()
+  return isAbsolute(candidate) ? candidate : resolvePath(process.cwd(), candidate)
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+class AcpClient {
+  constructor(handle, timeoutMs) {
+    this.handle = handle
+    this.timeoutMs = timeoutMs
+    this.nextId = 1
+    this.pending = new Map()
+    this.closed = false
+    this.updateHandler = undefined
+    this.stderrTail = ''
+    this.lines = undefined
+    this.start()
+  }
+
+  start() {
+    if (!this.handle.stdout) throw new Error('agy acp did not provide stdout')
+    this.lines = createInterface({ input: this.handle.stdout, crlfDelay: Infinity })
+    void this.readLoop()
+    void this.observeProcess()
+    if (this.handle.stderr) void this.drainStderr()
+  }
+
+  async drainStderr() {
+    try {
+      for await (const chunk of this.handle.stderr) {
+        this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-MAX_DIAGNOSTIC_CHARS)
+      }
+    } catch {}
+  }
+
+  async observeProcess() {
+    try {
+      const outcome = await this.handle.done
+      if (!this.closed && outcome.exitCode !== 0) {
+        const detail = this.stderrTail.trim()
+        this.failAll(new Error(`agy acp exited with code ${String(outcome.exitCode)}${detail ? `: ${detail}` : ''}`))
+      }
+    } catch (error) {
+      if (!this.closed) this.failAll(error)
+    }
+  }
+
+  async readLoop() {
+    try {
+      for await (const line of this.lines) {
+        const trimmed = String(line).trim()
+        if (trimmed.length === 0) continue
+        let message
+        try { message = JSON.parse(trimmed) } catch { continue }
+        if (message && Object.prototype.hasOwnProperty.call(message, 'id') &&
+          (Object.prototype.hasOwnProperty.call(message, 'result') || Object.prototype.hasOwnProperty.call(message, 'error'))) {
+          const pending = this.pending.get(message.id)
+          if (!pending) continue
+          this.pending.delete(message.id)
+          clearTimeout(pending.timer)
+          if (message.error) pending.reject(new AcpRpcError(
+            String(message.error.message ?? 'ACP request failed'),
+            message.error.code,
+            message.error.data,
+          ))
+          else pending.resolve(message.result)
+          continue
+        }
+        if (message?.method === 'session/update') {
+          this.updateHandler?.(message.params)
+          continue
+        }
+        if (message && Object.prototype.hasOwnProperty.call(message, 'id') && message.method) {
+          this.sendResponse(message.id, undefined, {
+            code: -32601,
+            message: `DSH Antigravity does not implement ACP client method ${String(message.method)}`,
+          })
+        }
+      }
+    } catch (error) {
+      if (!this.closed) this.failAll(error)
+    } finally {
+      if (!this.closed) this.failAll(new Error('agy acp closed its output stream'))
+    }
+  }
+
+  failAll(error) {
+    for (const [id, pending] of this.pending) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+      this.pending.delete(id)
+    }
+  }
+
+  send(message) {
+    if (this.closed || !this.handle.stdin) throw new Error('agy acp is closed')
+    this.handle.stdin.write(`${JSON.stringify(message)}\n`)
+  }
+
+  sendResponse(id, result, error) {
+    if (this.closed || !this.handle.stdin) return
+    const message = { jsonrpc: '2.0', id }
+    if (error) message.error = error
+    else message.result = result
+    try { this.send(message) } catch {}
+  }
+
+  request(method, params, timeoutMs = this.timeoutMs) {
+    if (this.closed) return Promise.reject(new Error('agy acp is closed'))
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`ACP request timed out: ${method}`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params })
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
+    })
+  }
+
+  notify(method, params) {
+    if (this.closed) return
+    this.send({ jsonrpc: '2.0', method, params })
+  }
+
+  async stop(graceMs) {
+    if (this.closed) return
+    this.closed = true
+    this.failAll(new Error('agy acp closed'))
+    try { this.lines?.close() } catch {}
+    try { this.handle.stdin?.end() } catch {}
+    let settled = false
+    const done = this.handle.done.then(() => { settled = true }, () => { settled = true })
+    await Promise.race([done, delay(graceMs)])
+    if (!settled) {
+      try { this.handle.terminate() } catch {}
+      try { await this.handle.waitForExit() } catch {}
+    }
+  }
+}
+
+async function spawnAcp(subprocess, config, signal) {
+  const executable = await subprocess.resolveExecutable(config.executable, undefined, signal)
+  const handle = subprocess.spawn({
+    argv: [executable, 'acp'],
+    cwd: resolvedCwd(config),
+    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+    graceMs: config.shutdownGraceMs,
+    signal,
+  })
+  return { handle, client: new AcpClient(handle, config.requestTimeoutMs) }
+}
+
+async function runModels(subprocess, config) {
+  const executable = await subprocess.resolveExecutable(config.executable)
+  const handle = subprocess.spawn({
+    argv: [executable, 'models'],
+    cwd: resolvedCwd(config),
+    stdio: {
+      stdin: 'ignore',
+      stdout: { maxBytes: 4 * 1024 * 1024 },
+      stderr: { maxBytes: 256 * 1024 },
+    },
+    graceMs: config.shutdownGraceMs,
+  })
+  let timer
+  try {
+    const result = await Promise.race([
+      handle.done,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { handle.terminate() } catch {}
+          reject(new Error('agy models timed out'))
+        }, config.requestTimeoutMs)
+      }),
+    ])
+    const output = handle.collected.stdout ? await handle.collected.stdout.readFrom(0) : { text: '' }
+    const errorOutput = handle.collected.stderr ? await handle.collected.stderr.readFrom(0) : { text: '' }
+    if (result.exitCode !== 0) {
+      const detail = boundedDiagnostic(errorOutput.text, output.text)
+      throw new Error(`agy models exited with code ${String(result.exitCode)}${detail ? `: ${detail}` : ''}`)
+    }
+    const models = parseModels(output.text)
+    if (models.length === 0) throw new LlmError('agy models returned no recognizable model entries', 'DISCOVERY_FAILED')
+    return models
+  } finally {
+    clearTimeout(timer)
+    try { await handle.waitForExit() } catch {}
+  }
+}
+
+function boundedDiagnostic(...values) {
+  return values.map(value => String(value ?? '').trim()).filter(Boolean).join('\n').slice(-MAX_DIAGNOSTIC_CHARS)
+}
+
+function parseModels(output) {
+  const models = []
+  const seen = new Set()
+  for (const rawLine of String(output).split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('[')) continue
+    const [idPart, ...nameParts] = line.split(/\t+/)
+    const id = String(idPart ?? '').trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id) || seen.has(id)) continue
+    const name = nameParts.join('\t').trim() || id
+    seen.add(id)
+    models.push({ id, name })
+  }
+  return models
+}
+
+function modelOption(configOptions, model) {
+  const option = findModelOption(configOptions)
+  return optionValues(option).some(value => value.value === model) ? option : undefined
+}
+
+async function runAcpModels(subprocess, config) {
+  let client
+  let sessionId
+  let closeSupported = false
+  let updatedConfigOptions
+  try {
+    const spawned = await spawnAcp(subprocess, config)
+    client = spawned.client
+    client.updateHandler = params => {
+      if (sessionId && params?.sessionId !== sessionId) return
+      const update = params?.update
+      if (update?.sessionUpdate !== 'config_option_update') return
+      const options = update.configOptions ?? update.config_options
+      if (Array.isArray(options)) updatedConfigOptions = options
+    }
+
+    const initialized = await client.request('initialize', {
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        auth: { terminal: false },
+      },
+      clientInfo: { name: 'dsh-antigravity', version: '0.1.0' },
+    })
+    if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+      throw new LlmError(
+        `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
+        'INVALID_RESPONSE',
+      )
+    }
+    const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
+    if (config.authMethod) {
+      const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
+      if (!advertised.includes(config.authMethod)) {
+        const suffix = advertised.length > 0 ? ` Available methods: ${advertised.join(', ')}.` : ''
+        throw new LlmError(`Antigravity ACP does not advertise authentication method ${config.authMethod}.${suffix}`, 'AUTH')
+      }
+      try {
+        await client.request('authenticate', { methodId: config.authMethod })
+      } catch (error) {
+        throw new LlmError(`Antigravity authentication failed for ${config.authMethod}: ${String(error?.message ?? error)}`, 'AUTH')
+      }
+    }
+
+    let created
+    try {
+      created = await client.request('session/new', { cwd: resolvedCwd(config), mcpServers: [] })
+    } catch (error) {
+      if (/authentication required/i.test(String(error?.message ?? error))) {
+        throw new LlmError('Antigravity requires authentication before ACP can expose its model catalog', 'AUTH')
+      }
+      throw error
+    }
+    sessionId = created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new LlmError('Antigravity ACP returned no session ID during model discovery', 'INVALID_RESPONSE')
+    }
+    closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
+
+    const initialOptions = Array.isArray(created.configOptions) ? created.configOptions : []
+    const selector = findModelOption(initialOptions)
+    const models = optionValues(selector)
+    if (!selector || models.length === 0) {
+      throw new LlmError('Antigravity ACP did not expose a selectable model catalog', 'DISCOVERY_UNSUPPORTED')
+    }
+
+    const currentValue = String(selector.currentValue ?? selector.value ?? '')
+    const discovered = []
+    for (const model of models) {
+      let modelOptions = model.value === currentValue ? initialOptions : undefined
+      if (!modelOptions) {
+        updatedConfigOptions = undefined
+        try {
+          const result = await client.request('session/set_config_option', {
+            sessionId,
+            configId: selector.id,
+            value: model.value,
+          })
+          if (Array.isArray(result?.configOptions)) modelOptions = result.configOptions
+          else if (Array.isArray(updatedConfigOptions)) modelOptions = updatedConfigOptions
+          else modelOptions = []
+        } catch (error) {
+          if (/timed out|exited|closed|transport|spawn|aborted/i.test(String(error?.message ?? error))) throw error
+          modelOptions = []
+        }
+      }
+      const info = modelFromOption(model, modelOptions)
+      if (info) discovered.push(info)
+    }
+    if (discovered.length === 0) throw new LlmError('Antigravity ACP returned no usable model entries', 'DISCOVERY_FAILED')
+    return {
+      models: discovered,
+      defaultModelId: models.some(model => model.value === currentValue) ? currentValue : undefined,
+    }
+  } finally {
+    if (client && sessionId && closeSupported) {
+      try { await client.request('session/close', { sessionId }, Math.min(config.requestTimeoutMs, 10000)) } catch {}
+    }
+    if (client) {
+      try { await client.stop(config.shutdownGraceMs) } catch {}
+    }
+  }
+}
+
+function failureCode(error) {
+  const message = String(error?.message ?? error)
+  if (/authentication required|authenticate|login|credential|oauth|api key/i.test(message)) return 'AUTH'
+  if (/timed out|timeout/i.test(message)) return 'TIMEOUT'
+  if (/aborted|cancelled|canceled/i.test(message)) return 'ABORTED'
+  if (/invalid json|invalid response|parse/i.test(message)) return 'INVALID_RESPONSE'
+  if (/exited|closed|spawn|not found|enoent|eacces|pipe|stdin|stdout/i.test(message)) return 'TRANSPORT'
+  return 'UNKNOWN'
+}
+
+function asLlmError(error, prefix = 'Antigravity ACP request failed') {
+  if (error instanceof LlmError) return error
+  const message = `${prefix}: ${String(error?.message ?? error)}`
+  return new LlmError(message, failureCode(error))
+}
+
+function finishFor(stopReason, cancelled) {
+  if (!ACP_STOP_REASONS.has(stopReason)) {
+    throw new LlmError(`Antigravity ACP returned an invalid stop reason: ${String(stopReason)}`, 'INVALID_RESPONSE')
+  }
+  if (cancelled || stopReason === 'cancelled') {
+    return {
+      kind: 'aborted',
+      failure: { message: 'Antigravity ACP generation was cancelled', code: 'ABORTED' },
+    }
+  }
+  if (stopReason === 'max_tokens') return { kind: 'max-tokens' }
+  return { kind: 'stop' }
+}
+
+function updateText(update) {
+  return update?.content?.type === 'text' ? String(update.content.text ?? '') : ''
+}
+
+function usageOf(usage) {
+  if (!usage || typeof usage !== 'object') return undefined
+  const inputTokens = Number(usage.inputTokens)
+  const outputTokens = Number(usage.outputTokens)
+  const totalTokens = Number(usage.totalTokens)
+  if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+    !Number.isSafeInteger(outputTokens) || outputTokens < 0) return undefined
+  const result = { inputTokens, outputTokens }
+  if (Number.isSafeInteger(totalTokens) && totalTokens >= 0) result.totalTokens = totalTokens
+  const reasoningTokens = Number(usage.thoughtTokens)
+  const cacheReadTokens = Number(usage.cachedReadTokens)
+  const cacheWriteTokens = Number(usage.cachedWriteTokens)
+  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0) result.reasoningTokens = reasoningTokens
+  if (Number.isSafeInteger(cacheReadTokens) && cacheReadTokens >= 0) result.cacheReadTokens = cacheReadTokens
+  if (Number.isSafeInteger(cacheWriteTokens) && cacheWriteTokens >= 0) result.cacheWriteTokens = cacheWriteTokens
+  return result
+}
+
+class AntigravityAdapter extends LlmAdapter {
+  constructor(subprocess, config) {
+    super()
+    this.subprocess = subprocess
+    this.config = config
+    this.modelsCache = undefined
+    this.modelsCacheKey = undefined
+  }
+
+  currentConfig() {
+    return normaliseConfig(this.config)
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: 'Antigravity' }
+  }
+
+  async listModels(provider) {
+    const config = this.currentConfig()
+    const cacheKey = `${config.executable}\u0000${resolvedCwd(config)}\u0000${config.authMethod}`
+    const now = Date.now()
+    if (this.modelsCache && this.modelsCacheKey === cacheKey && now - this.modelsCache.at < config.modelsCacheMs) {
+      return this.modelsCache.models.map(model => ({ provider, ...model, inputModalities: ['text'] }))
+    }
+
+    let models
+    let defaultModelId
+    try {
+      const catalog = await runAcpModels(this.subprocess, config)
+      models = catalog.models
+      defaultModelId = catalog.defaultModelId
+    } catch (acpError) {
+      try {
+        models = await runModels(this.subprocess, config)
+      } catch (cliError) {
+        throw new LlmError(
+          `Unable to discover Antigravity models from ACP (${String(acpError?.message ?? acpError)}) or agy models (${String(cliError?.message ?? cliError)})`,
+          failureCode(acpError) === 'AUTH' ? 'AUTH' : 'DISCOVERY_FAILED',
+        )
+      }
+    }
+
+    this.modelsCache = { at: now, models, defaultModelId }
+    this.modelsCacheKey = cacheKey
+    return models.map(model => ({ provider, ...model, inputModalities: ['text'] }))
+  }
+
+  async resolveModel(provider, model) {
+    const config = this.currentConfig()
+    const cacheKey = `${config.executable}\u0000${resolvedCwd(config)}\u0000${config.authMethod}`
+    let models = this.modelsCache?.models
+    if (!models || this.modelsCacheKey !== cacheKey || Date.now() - this.modelsCache.at >= config.modelsCacheMs) {
+      const listed = await this.listModels(provider)
+      models = listed.map(({ provider: _provider, inputModalities: _inputModalities, ...entry }) => entry)
+    }
+
+    const resolved = resolveCatalogModel(models, model)
+    const info = resolved?.model ?? resolveDefaultAlias(
+      models,
+      model,
+      DEFAULT_MODEL,
+      this.modelsCache?.defaultModelId,
+    )
+    return {
+      provider,
+      id: info?.id ?? model,
+      name: info?.name ?? model,
+      inputModalities: ['text'],
+      ...(info?.reasoning ? { reasoning: info.reasoning } : {}),
+    }
+  }
+
+  async *stream(options) {
+    const config = this.currentConfig()
+    if (options.signal?.aborted) {
+      yield { type: 'finish', reason: finishFor('cancelled', true) }
+      return
+    }
+
+    let client
+    let sessionId
+    let latestConfigOptions
+    let closeSupported = false
+    let cancelled = false
+    let abortHandler
+    try {
+      const spawned = await spawnAcp(this.subprocess, config, options.signal)
+      client = spawned.client
+      const updates = new AsyncQueue()
+      client.updateHandler = params => {
+        if (params?.sessionId !== sessionId) return
+        const update = params.update
+        if (update?.sessionUpdate === 'config_option_update') {
+          const options = update.configOptions ?? update.config_options
+          if (Array.isArray(options)) latestConfigOptions = options
+        }
+        updates.push({ kind: 'update', update })
+      }
+      abortHandler = () => {
+        cancelled = true
+        if (sessionId) {
+          try { client.notify('session/cancel', { sessionId }) } catch {}
+        }
+      }
+      options.signal?.addEventListener('abort', abortHandler, { once: true })
+
+      const initialized = await client.request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          auth: { terminal: false },
+        },
+        clientInfo: { name: 'dsh-antigravity', version: '0.1.0' },
+      })
+      if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        throw new LlmError(
+          `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
+          'INVALID_RESPONSE',
+        )
+      }
+      const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
+      if (config.authMethod) {
+        const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
+        if (!advertised.includes(config.authMethod)) {
+          const suffix = advertised.length > 0 ? ` Available methods: ${advertised.join(', ')}.` : ''
+          throw new LlmError(`Antigravity ACP does not advertise authentication method ${config.authMethod}.${suffix}`, 'AUTH')
+        }
+        try {
+          await client.request('authenticate', { methodId: config.authMethod })
+        } catch (error) {
+          throw new LlmError(`Antigravity authentication failed for ${config.authMethod}: ${String(error?.message ?? error)}`, 'AUTH')
+        }
+      }
+
+      let created
+      try {
+        created = await client.request('session/new', { cwd: resolvedCwd(config), mcpServers: [] })
+      } catch (error) {
+        if (/authentication required/i.test(String(error?.message ?? error))) {
+          const advertised = authMethods
+            .map(method => String(method?.id ?? ''))
+            .filter(Boolean)
+            .join(', ')
+          const suffix = advertised.length > 0 ? ` Available methods: ${advertised}.` : ''
+          throw new LlmError(
+            `Antigravity requires authentication. Authenticate the agy account outside DSH, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
+            'AUTH',
+          )
+        }
+        throw error
+      }
+      sessionId = created?.sessionId
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new LlmError('Antigravity ACP returned no session ID', 'INVALID_RESPONSE')
+      }
+      closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
+
+      const requestedModel = options.model || config.model
+      const resolution = resolveCatalogModel(this.modelsCache?.models, requestedModel)
+      const defaultAlias = resolveDefaultAlias(
+        this.modelsCache?.models,
+        requestedModel,
+        DEFAULT_MODEL,
+        this.modelsCache?.defaultModelId,
+      )?.id
+      const selectedModel = resolution?.model?.id ?? defaultAlias ?? requestedModel
+      const selectedEffort = options.reasoningEffort
+      const selectedOption = modelOption(created?.configOptions, selectedModel)
+      if (!selectedOption) {
+        throw new LlmError(
+          `Antigravity ACP does not expose a model selector for the requested model ${selectedModel}`,
+          'MODEL_UNSUPPORTED',
+        )
+      }
+      latestConfigOptions = undefined
+      const modelResult = await client.request('session/set_config_option', {
+        sessionId,
+        configId: selectedOption.id,
+        value: selectedModel,
+      })
+      const activeConfigOptions = Array.isArray(modelResult?.configOptions)
+        ? modelResult.configOptions
+        : Array.isArray(latestConfigOptions) ? latestConfigOptions : created?.configOptions
+
+      if (selectedEffort !== undefined) {
+        const effortOption = findReasoningOption(activeConfigOptions)
+        const effortValue = String(selectedEffort)
+        const supportedEffort = optionValues(effortOption).some(value => value.value === effortValue)
+        if (!effortOption || !supportedEffort) {
+          throw new LlmError(
+            `Antigravity ACP does not expose reasoning effort ${effortValue} for model ${selectedModel}`,
+            'UNSUPPORTED_REASONING_EFFORT',
+          )
+        }
+        await client.request('session/set_config_option', {
+          sessionId,
+          configId: effortOption.id,
+          value: effortValue,
+        })
+      }
+
+      if (cancelled) {
+        yield { type: 'finish', reason: finishFor('cancelled', true) }
+        return
+      }
+
+      const promptPromise = client.request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: promptText(options) }],
+      }).then(result => {
+        updates.push({ kind: 'response', result })
+      }).catch(error => {
+        updates.push({ kind: 'error', error })
+      })
+      void promptPromise
+
+      let text = ''
+      let reasoning = ''
+      let usage
+      let textStarted = false
+      let reasoningStarted = false
+      let response
+      while (!response) {
+        const item = await updates.shift()
+        if (item.kind === 'error') throw item.error
+        if (item.kind === 'closed') throw new Error('Antigravity ACP update stream closed before prompt completion')
+        if (item.kind === 'response') {
+          response = item.result
+          break
+        }
+        const update = item.update
+        if (update?.sessionUpdate === 'agent_message_chunk') {
+          const delta = updateText(update)
+          if (delta.length > 0) {
+            if (!textStarted) {
+              textStarted = true
+              yield { type: 'block-start', index: 0, blockType: 'text' }
+            }
+            text += delta
+            yield { type: 'text-delta', index: 0, text: delta }
+          }
+        } else if (update?.sessionUpdate === 'agent_thought_chunk') {
+          const delta = updateText(update)
+          if (delta.length > 0) {
+            if (!reasoningStarted) {
+              reasoningStarted = true
+              yield { type: 'block-start', index: 1, blockType: 'reasoning' }
+            }
+            reasoning += delta
+            yield { type: 'reasoning-delta', index: 1, text: delta }
+          }
+        } else if (update?.sessionUpdate === 'usage_update') {
+          usage = usageOf(update.usage)
+        }
+      }
+
+      if (textStarted) yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      if (reasoningStarted) yield { type: 'block-end', index: 1, block: { type: 'reasoning', text: reasoning } }
+      const responseUsage = usageOf(response?.usage)
+      if (responseUsage) usage = responseUsage
+      if (usage) yield { type: 'usage', usage }
+      yield { type: 'finish', reason: finishFor(response?.stopReason, cancelled) }
+      return
+    } catch (error) {
+      if (cancelled || options.signal?.aborted) {
+        yield { type: 'finish', reason: finishFor('cancelled', true) }
+        return
+      }
+      throw asLlmError(error)
+    } finally {
+      if (options.signal && abortHandler) options.signal.removeEventListener('abort', abortHandler)
+      if (client && sessionId && closeSupported) {
+        try { await client.request('session/close', { sessionId }, Math.min(config.requestTimeoutMs, 10000)) } catch {}
+      }
+      if (client) {
+        try { await client.stop(config.shutdownGraceMs) } catch {}
+      }
+    }
+  }
+}
+
+export function apply(ctx, config) {
+  const adapter = new AntigravityAdapter(ctx.subprocess, config)
+  const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
+  try {
+    const disposeProviders = ctx.llm.registerConfigurableProviders([{
+      provider: PROVIDER,
+      displayName: 'Antigravity',
+      settingsNs: ctx.fiber.entry?.options.id ?? name,
+      settingsPath: [],
+    }])
+    return () => {
+      disposeProviders()
+      disposeAdapter()
+    }
+  } catch (error) {
+    disposeAdapter()
+    throw error
+  }
+}
