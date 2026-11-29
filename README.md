@@ -206,7 +206,7 @@ pnpm test        # 等价于 node --test
 2. 在 GitHub 上基于该标签创建 Release。
 3. 工作流会安装依赖、运行测试、校验 Release 标签与 `package.json` 版本一致，然后执行 `npm publish --provenance`。
 
-仓库需要配置 `NPM_TOKEN` secret：一个对 `@muou000` scope 有读写权限的 npm Granular Access Token。也可以先在 Actions 页手动运行该工作流并勾选 dry run 验证配置。
+仓库需要配置 `NPM_TOKEN` secret：一个对 `@muou000` scope 有读写权限的 npm Granular Access Token（账号启用 2FA 时需允许 bypass 2FA）。首次发布成功后，推荐在 npm 包设置中配置 Trusted Publishing（GitHub Actions、仓库 `muou000/dsh-antigravity`、workflow `publish.yml`），然后删除 `NPM_TOKEN`；工作流检测不到该 secret 时会安装 npm ≥ 11.5 并改用 OIDC 发布。也可以先在 Actions 页手动运行该工作流并勾选 dry run 验证配置。
 
 ## English
 
@@ -301,4 +301,4 @@ pnpm test   # node --test
 
 ## Publishing
 
-Maintainers bump the version (`pnpm version patch`), push the tag, and create a GitHub Release. The `Publish to npm` workflow runs tests, checks that the release tag matches `package.json`, and publishes with `npm publish --provenance`. Add an `NPM_TOKEN` repository secret containing an npm granular access token with read/write access to the `@muou000` scope; use the manual workflow dispatch with the dry-run option to validate the setup first.
+Maintainers bump the version (`pnpm version patch`), push the tag, and create a GitHub Release. The `Publish to npm` workflow runs tests, checks that the release tag matches `package.json`, and publishes with `npm publish --provenance`. Add an `NPM_TOKEN` repository secret containing an npm granular access token with read/write access to the `@muou000` scope (allow 2FA bypass if the account requires 2FA). After the first publish, configure npm Trusted Publishing for this repository and workflow, then delete `NPM_TOKEN`; without the secret the workflow installs npm >= 11.5 and publishes with OIDC. Use the manual workflow dispatch with the dry-run option to validate the setup first.
