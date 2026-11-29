@@ -6,7 +6,7 @@ function contextFor({ failProviderRegistration = false } = {}) {
   const disposed = []
   const ctx = {
     subprocess: {},
-    fiber: { entry: { options: { id: 'local/dsh-antigravity' } } },
+    fiber: { entry: { options: { id: 'muou000/dsh-antigravity' } } },
     llm: {
       registerAdapter(providers, adapter) {
         assert.deepEqual(providers, ['antigravity'])

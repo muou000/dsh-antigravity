@@ -1,0 +1,94 @@
+name: Publish to npm
+
+# Publishes @muou000/dsh-antigravity when a GitHub Release is published, or
+# manually from the Actions tab. The package version in package.json is the
+# source of truth; release tags must be v<version> (for example v0.1.0).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm publish --dry-run without uploading to npm'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  # Required for npm provenance (--provenance). The repository is public.
+  id-token: write
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '10'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::Release tag '$RELEASE_TAG' does not match package.json version 'v$version'."
+            exit 1
+          fi
+          echo "Release tag $RELEASE_TAG matches package version $version."
+
+      - name: Check whether this version is already on npm
+        id: version_check
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$name@$version is already published; publish step will be skipped."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "$name@$version is not on npm yet."
+          fi
+
+      - name: Dry-run publish
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.dry_run &&
+          steps.version_check.outputs.exists != 'true'
+        run: npm publish --access public --dry-run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish to npm
+        if: >-
+          steps.version_check.outputs.exists != 'true' &&
+          (github.event_name == 'release' || !inputs.dry_run)
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

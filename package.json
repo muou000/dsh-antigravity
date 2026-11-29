@@ -1,8 +1,7 @@
 {
-  "name": "@local/dsh-antigravity",
+  "name": "@muou000/dsh-antigravity",
   "version": "0.1.0",
   "description": "Antigravity ACP model provider for DeepSeek Harness",
-  "private": true,
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -20,6 +19,17 @@
   ],
   "scripts": {
     "test": "node --test"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/muou000/dsh-antigravity.git"
+  },
+  "homepage": "https://github.com/muou000/dsh-antigravity#readme",
+  "bugs": {
+    "url": "https://github.com/muou000/dsh-antigravity/issues"
   },
   "dependencies": {
     "@deepseek-ai/dsh-llm": "0.2.2-rc.5",

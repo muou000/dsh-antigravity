@@ -2,7 +2,7 @@
 
 一个 DeepSeek Harness（DSH）插件：在本机启动 Google Antigravity CLI（`agy`）的 ACP 服务，把 Antigravity 的模型接入 DSH。
 
-- 包名：`@local/dsh-antigravity`（本地 bundle）
+- 包名：`@muou000/dsh-antigravity`（DSH bundle）
 - 供应商 ID：`antigravity`
 - 外部依赖：`agy`，需支持 ACP 协议版本 1
 - 实现参考：[T3 Antigravity ACP support](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/acp/AntigravityAcpSupport.ts)、[T3 native model/default-alias handling](https://github.com/pingdotgg/t3code/blob/d7cf8aaa8d4fbcbdd523b4f4bc86fda5c47b4a70/apps/server/src/provider/Layers/AntigravityProvider.ts)
@@ -20,6 +20,7 @@
 - [限制](#限制)
 - [故障排查](#故障排查)
 - [开发与测试](#开发与测试)
+- [发布（维护者）](#发布维护者)
 - [English](#english)
 
 ## 这个项目做什么
@@ -197,11 +198,21 @@ pnpm test        # 等价于 node --test
 
 运行时依赖：`@deepseek-ai/dsh-llm`、`@deepseek-ai/schemastery`。插件通过 `cordis.patch.yml` 以 `llm-antigravity` 名称插入 DSH 的 `llm` 服务。
 
+## 发布（维护者）
+
+发布由 [`.github/workflows/publish.yml`](https://github.com/muou000/dsh-antigravity/blob/main/.github/workflows/publish.yml) 完成：
+
+1. 更新版本号并提交，例如 `pnpm version patch`（会创建 commit 和 `v0.1.1` 标签），然后 `git push --follow-tags`。
+2. 在 GitHub 上基于该标签创建 Release。
+3. 工作流会安装依赖、运行测试、校验 Release 标签与 `package.json` 版本一致，然后执行 `npm publish --provenance`。
+
+仓库需要配置 `NPM_TOKEN` secret：一个对 `@muou000` scope 有读写权限的 npm Granular Access Token。也可以先在 Actions 页手动运行该工作流并勾选 dry run 验证配置。
+
 ## English
 
 A DeepSeek Harness (DSH) plugin that connects DSH to Google Antigravity through the local Antigravity CLI's ACP server (`agy acp`).
 
-- Package: `@local/dsh-antigravity` (local bundle)
+- Package: `@muou000/dsh-antigravity` (DSH bundle)
 - Provider id: `antigravity`
 - External requirement: `agy` with ACP protocol version 1
 - References: [T3 Antigravity ACP support](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/acp/AntigravityAcpSupport.ts), [T3 native model/default-alias handling](https://github.com/pingdotgg/t3code/blob/d7cf8aaa8d4fbcbdd523b4f4bc86fda5c47b4a70/apps/server/src/provider/Layers/AntigravityProvider.ts)
@@ -287,3 +298,7 @@ Plain ESM, no build step:
 pnpm install
 pnpm test   # node --test
 ```
+
+## Publishing
+
+Maintainers bump the version (`pnpm version patch`), push the tag, and create a GitHub Release. The `Publish to npm` workflow runs tests, checks that the release tag matches `package.json`, and publishes with `npm publish --provenance`. Add an `NPM_TOKEN` repository secret containing an npm granular access token with read/write access to the `@muou000` scope; use the manual workflow dispatch with the dry-run option to validate the setup first.
