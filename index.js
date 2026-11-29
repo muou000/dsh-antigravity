@@ -14,6 +14,7 @@ import {
 export const name = 'llm-antigravity'
 export const inject = ['llm', 'subprocess']
 
+const PLUGIN_VERSION = '0.1.1'
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1
@@ -26,7 +27,6 @@ const DEFAULT_CONFIG = Object.freeze({
   authMethod: '',
   requestTimeoutMs: 180000,
   shutdownGraceMs: 5000,
-  modelsCacheMs: 300000,
 })
 
 /** Settings exposed in DSH's generated provider form. */
@@ -37,7 +37,6 @@ export const Config = z.object({
   authMethod: z.string().default(DEFAULT_CONFIG.authMethod).volatile(),
   requestTimeoutMs: z.number().step(1).min(1000).max(2147483647).default(DEFAULT_CONFIG.requestTimeoutMs).volatile(),
   shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
-  modelsCacheMs: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_CONFIG.modelsCacheMs).volatile(),
 }).i18n({
   en: {
     executable: 'agy command or full executable path available to the DSH Host.',
@@ -46,7 +45,6 @@ export const Config = z.object({
     authMethod: 'Optional ACP authenticate method id. Leave blank unless required; the id must be advertised by the current ACP server. Authenticate the agy account outside DSH.',
     requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
     shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
-    modelsCacheMs: 'Model catalog cache duration in milliseconds. Set to 0 to disable caching.',
   },
   zh: {
     executable: 'DSH Host 可执行的 agy 命令或程序完整路径。',
@@ -55,7 +53,6 @@ export const Config = z.object({
     authMethod: '可选的 ACP authenticate 方法 ID。除非服务端要求，否则留空；ID 必须由当前 ACP 服务端公布。agy 账号需在 DSH 外完成认证。',
     requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
     shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
-    modelsCacheMs: '模型目录缓存时长，单位为毫秒；设为 0 可禁用缓存。',
   },
 })
 
@@ -78,7 +75,6 @@ function normaliseConfig(input) {
   const authMethod = unwrapConfigValue(raw.authMethod)
   const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
   const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
-  const modelsCacheMs = unwrapConfigValue(raw.modelsCacheMs)
   return {
     executable: typeof executable === 'string' && executable.trim().length > 0
       ? executable.trim() : DEFAULT_CONFIG.executable,
@@ -87,7 +83,6 @@ function normaliseConfig(input) {
     authMethod: typeof authMethod === 'string' ? authMethod.trim() : DEFAULT_CONFIG.authMethod,
     requestTimeoutMs: positiveInteger(requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 1000),
     shutdownGraceMs: positiveInteger(shutdownGraceMs, DEFAULT_CONFIG.shutdownGraceMs, 100),
-    modelsCacheMs: positiveInteger(modelsCacheMs, DEFAULT_CONFIG.modelsCacheMs, 0),
   }
 }
 
@@ -418,7 +413,7 @@ async function runAcpModels(subprocess, config) {
         terminal: false,
         auth: { terminal: false },
       },
-      clientInfo: { name: 'dsh-antigravity', version: '0.1.0' },
+      clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
     })
     if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
       throw new LlmError(
@@ -500,6 +495,26 @@ async function runAcpModels(subprocess, config) {
   }
 }
 
+async function discoverModels(subprocess, config) {
+  let models
+  let defaultModelId
+  try {
+    const catalog = await runAcpModels(subprocess, config)
+    models = catalog.models
+    defaultModelId = catalog.defaultModelId
+  } catch (acpError) {
+    try {
+      models = await runModels(subprocess, config)
+    } catch (cliError) {
+      throw new LlmError(
+        `Unable to discover Antigravity models from ACP (${String(acpError?.message ?? acpError)}) or agy models (${String(cliError?.message ?? cliError)})`,
+        failureCode(acpError) === 'AUTH' ? 'AUTH' : 'DISCOVERY_FAILED',
+      )
+    }
+  }
+  return { models, defaultModelId }
+}
+
 function failureCode(error) {
   const message = String(error?.message ?? error)
   if (/authentication required|authenticate|login|credential|oauth|api key/i.test(message)) return 'AUTH'
@@ -557,8 +572,16 @@ class AntigravityAdapter extends LlmAdapter {
     super()
     this.subprocess = subprocess
     this.config = config
-    this.modelsCache = undefined
-    this.modelsCacheKey = undefined
+    const catalogConfig = normaliseConfig(config)
+    this.catalog = undefined
+    this.catalogPromise = discoverModels(subprocess, catalogConfig)
+      .then(catalog => {
+        this.catalog = catalog
+        return catalog
+      })
+    // Keep startup discovery failures available to later model queries without
+    // producing an unhandled-rejection warning when no query is made.
+    void this.catalogPromise.catch(() => {})
   }
 
   currentConfig() {
@@ -570,50 +593,18 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async listModels(provider) {
-    const config = this.currentConfig()
-    const cacheKey = `${config.executable}\u0000${resolvedCwd(config)}\u0000${config.authMethod}`
-    const now = Date.now()
-    if (this.modelsCache && this.modelsCacheKey === cacheKey && now - this.modelsCache.at < config.modelsCacheMs) {
-      return this.modelsCache.models.map(model => ({ provider, ...model, inputModalities: ['text'] }))
-    }
-
-    let models
-    let defaultModelId
-    try {
-      const catalog = await runAcpModels(this.subprocess, config)
-      models = catalog.models
-      defaultModelId = catalog.defaultModelId
-    } catch (acpError) {
-      try {
-        models = await runModels(this.subprocess, config)
-      } catch (cliError) {
-        throw new LlmError(
-          `Unable to discover Antigravity models from ACP (${String(acpError?.message ?? acpError)}) or agy models (${String(cliError?.message ?? cliError)})`,
-          failureCode(acpError) === 'AUTH' ? 'AUTH' : 'DISCOVERY_FAILED',
-        )
-      }
-    }
-
-    this.modelsCache = { at: now, models, defaultModelId }
-    this.modelsCacheKey = cacheKey
+    const { models } = await this.catalogPromise
     return models.map(model => ({ provider, ...model, inputModalities: ['text'] }))
   }
 
   async resolveModel(provider, model) {
-    const config = this.currentConfig()
-    const cacheKey = `${config.executable}\u0000${resolvedCwd(config)}\u0000${config.authMethod}`
-    let models = this.modelsCache?.models
-    if (!models || this.modelsCacheKey !== cacheKey || Date.now() - this.modelsCache.at >= config.modelsCacheMs) {
-      const listed = await this.listModels(provider)
-      models = listed.map(({ provider: _provider, inputModalities: _inputModalities, ...entry }) => entry)
-    }
-
+    const { models, defaultModelId } = await this.catalogPromise
     const resolved = resolveCatalogModel(models, model)
     const info = resolved?.model ?? resolveDefaultAlias(
       models,
       model,
       DEFAULT_MODEL,
-      this.modelsCache?.defaultModelId,
+      defaultModelId,
     )
     return {
       provider,
@@ -630,6 +621,7 @@ class AntigravityAdapter extends LlmAdapter {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
     }
+    await this.catalogPromise
 
     let client
     let sessionId
@@ -665,7 +657,7 @@ class AntigravityAdapter extends LlmAdapter {
           terminal: false,
           auth: { terminal: false },
         },
-        clientInfo: { name: 'dsh-antigravity', version: '0.1.0' },
+        clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
       })
       if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
         throw new LlmError(
@@ -711,12 +703,14 @@ class AntigravityAdapter extends LlmAdapter {
       closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
 
       const requestedModel = options.model || config.model
-      const resolution = resolveCatalogModel(this.modelsCache?.models, requestedModel)
+      const catalog = this.catalog
+      const catalogModels = catalog?.models
+      const resolution = resolveCatalogModel(catalogModels, requestedModel)
       const defaultAlias = resolveDefaultAlias(
-        this.modelsCache?.models,
+        catalogModels,
         requestedModel,
         DEFAULT_MODEL,
-        this.modelsCache?.defaultModelId,
+        catalog?.defaultModelId,
       )?.id
       const selectedModel = resolution?.model?.id ?? defaultAlias ?? requestedModel
       const selectedEffort = options.reasoningEffort

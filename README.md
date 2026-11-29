@@ -55,7 +55,7 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 - 注册 `antigravity` 模型供应商，模型通过本机 `agy acp` 的 ACP 接口访问。
 - 模型 ID、名称和顺序由 ACP 提供；ACP 的 `thought_level` 选项映射为 DSH 独立的推理级别选择器。
 - 流式返回文本和思考内容。
-- 支持中断生成、token 用量上报和模型目录缓存。
+- 支持中断生成、token 用量上报；插件加载时发现一次模型目录并在插件生命周期内复用。
 - ACP 目录不可用时回退到 `agy models`，保留原生模型 ID。
 
 ## 目前限制

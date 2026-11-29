@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity 模型供应商",
-    "description": "通过本机 agy ACP 为 DSH 接入 Google Antigravity 模型。模型 ID 和每个模型的思考级别来自 ACP；ACP 无法发现目录时回退到 agy models。需在 DSH 外认证 agy 账号；authMethod 必须由当前 ACP 服务端公布，且 ACP 不提供交互式终端登录。每次生成使用独立 ACP 会话。图片以占位文字处理，ACP 工具未桥接至 DSH。"
+    "description": "通过本机 agy ACP 为 DSH 接入 Google Antigravity 模型。插件启动时获取一次模型目录和每个模型的思考级别；ACP 无法发现目录时回退到 agy models。需在 DSH 外认证 agy 账号；authMethod 必须由当前 ACP 服务端公布，且 ACP 不提供交互式终端登录。每次生成使用独立 ACP 会话。图片以占位文字处理，ACP 工具未桥接至 DSH。"
   }
 }

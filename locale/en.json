@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity model provider",
-    "description": "Adds Google Antigravity models to DSH through local agy ACP. Model ids and per-model thought levels are read from ACP; agy models is used as a catalog fallback when ACP discovery is unavailable. Authenticate the agy account outside DSH; any authMethod must be advertised by the current ACP server, which has no interactive terminal login. Each generation starts a separate ACP session. Images are placeholders and ACP tools are not bridged to DSH."
+    "description": "Adds Google Antigravity models to DSH through local agy ACP. The model catalog and per-model thought levels are loaded once when the plugin starts; agy models is used as a catalog fallback when ACP discovery is unavailable. Authenticate the agy account outside DSH; any authMethod must be advertised by the current ACP server, which has no interactive terminal login. Each generation starts a separate ACP session. Images are placeholders and ACP tools are not bridged to DSH."
   }
 }
