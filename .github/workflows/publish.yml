@@ -3,6 +3,11 @@ name: Publish to npm
 # Publishes @muou000/dsh-antigravity when a GitHub Release is published, or
 # manually from the Actions tab. The package version in package.json is the
 # source of truth; release tags must be v<version> (for example v0.1.0).
+#
+# Authentication: set the NPM_TOKEN repository secret (granular access token
+# with read/write access to @muou000) for the first publish. After configuring
+# npm Trusted Publishing for this repository/workflow, delete NPM_TOKEN and the
+# job will use GitHub OIDC instead.
 on:
   release:
     types: [published]
@@ -42,7 +47,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '22'
-          registry-url: https://registry.npmjs.org
           cache: pnpm
 
       - name: Install dependencies
@@ -63,6 +67,18 @@ jobs:
           fi
           echo "Release tag $RELEASE_TAG matches package version $version."
 
+      - name: Configure npm authentication
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+            echo "::notice::Using the NPM_TOKEN secret for npm authentication."
+          else
+            echo "::notice::NPM_TOKEN is not set; installing npm >= 11.5 for Trusted Publishing (OIDC)."
+            npm install --global 'npm@^11.5.0'
+          fi
+
       - name: Check whether this version is already on npm
         id: version_check
         run: |
@@ -82,13 +98,9 @@ jobs:
           inputs.dry_run &&
           steps.version_check.outputs.exists != 'true'
         run: npm publish --access public --dry-run
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish to npm
         if: >-
           steps.version_check.outputs.exists != 'true' &&
           (github.event_name == 'release' || !inputs.dry_run)
         run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
