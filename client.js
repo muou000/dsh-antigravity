@@ -50,6 +50,19 @@ window.__ModuleLoader__.load({
         empty: 'Antigravity did not return any models.', loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
         saveFailed: 'Could not save the change. Refresh and try again.', saving: 'Saving…',
+        configTitle: 'Antigravity runtime', configDescription: 'Controls agy startup and ACP requests on the Host.',
+        executable: 'Executable', cwd: 'Working directory', model: 'Default model (fallback)', authMethod: 'ACP authentication method ID (optional)',
+        modelHelp: 'Used only when a request has no model. Enter a model ID supported by agy.',
+        authMethodHelp: "Leave blank for agy's default. Set only a method advertised by agy; Google sign-in is separate.",
+        requestTimeoutMs: 'Request timeout (ms)', shutdownGraceMs: 'Shutdown grace period (ms)',
+        saveConfig: 'Save runtime settings', configSaving: 'Saving runtime settings…', configSaved: 'Runtime settings saved.',
+        configLoadFailed: 'Could not read runtime settings. Check the connection, then reopen this settings view.',
+        configSaveFailed: 'Could not save runtime settings. Check the connection and try again; your draft is preserved.',
+        configConflict: 'A runtime setting changed elsewhere. Save again to overwrite it with your draft.',
+        configReadOnly: 'Runtime settings are read-only in this profile.',
+        configInvalidModel: 'Default model must not be empty.',
+        configInvalidTimeout: 'Request timeout must be a whole number from 1,000 to 2,147,483,647 ms.',
+        configInvalidGrace: 'Shutdown grace period must be a whole number from 100 to 2,147,483,647 ms.',
       },
       zh: {
         login: '使用 Google 登录', starting: '正在打开 Google 登录页面…',
@@ -71,6 +84,19 @@ window.__ModuleLoader__.load({
         empty: 'Antigravity 未返回任何模型。', loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
         saveFailed: '未能保存更改，请刷新后重试。', saving: '正在保存…',
+        configTitle: 'Antigravity 运行配置', configDescription: '用于控制 Host 上 agy 的启动和 ACP 请求。',
+        executable: '可执行文件', cwd: '工作目录', model: '默认模型（备用）', authMethod: 'ACP 认证方法 ID（可选）',
+        modelHelp: '仅在请求未指定模型时使用。请填写 agy 支持的模型 ID。',
+        authMethodHelp: '留空则使用 agy 默认方式。仅填写 agy 公布的方法；Google 登录使用单独的登录按钮。',
+        requestTimeoutMs: '请求超时（毫秒）', shutdownGraceMs: '退出宽限期（毫秒）',
+        saveConfig: '保存运行配置', configSaving: '正在保存运行配置…', configSaved: '运行配置已保存。',
+        configLoadFailed: '无法读取运行配置，请检查连接后重新打开此设置视图。',
+        configSaveFailed: '无法保存运行配置，请检查连接后重试；草稿已保留。',
+        configConflict: '运行设置已被其他操作修改。再次保存将用当前草稿覆盖。',
+        configReadOnly: '当前配置中的运行设置为只读。',
+        configInvalidModel: '默认模型不能为空。',
+        configInvalidTimeout: '请求超时必须为 1,000 至 2,147,483,647 之间的整数毫秒。',
+        configInvalidGrace: '退出宽限期必须为 100 至 2,147,483,647 之间的整数毫秒。',
       },
     }
     const stack = { display: 'grid', gap: 8, minWidth: 0 }
@@ -117,6 +143,7 @@ window.__ModuleLoader__.load({
       return {
         readSettings, disabledIds, setEnabled,
         models: async (refresh = false) => unwrap(await api.models(refresh)),
+        mutate: (namespace, operations, revision) => settings.mutate(namespace, operations, revision),
         watchSettings: refresh => ctx.remote.$on('settings/document-updated', refresh),
         begin: async id => unwrap(await api.beginLogin(id)),
         submit: async (id, value) => unwrap(await api.submitLogin(id, value)),
@@ -256,6 +283,124 @@ window.__ModuleLoader__.load({
         error ? message(t(error), true) : null)
     }
 
+    function ConfigEditor({ ops, provider, t }) {
+      const [snapshot, setSnapshot] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [saving, setSaving] = useState(false)
+      const [status, setStatus] = useState(null)
+      const pathKey = JSON.stringify(provider.settingsPath)
+      useEffect(() => {
+        let live = true
+        let request = 0
+        async function refresh() {
+          const currentRequest = ++request
+          setLoading(true)
+          try {
+            const current = await ops.readSettings(provider)
+            if (!live || currentRequest !== request) return
+            const profile = profileAt(current.view, provider.settingsPath)
+            setSnapshot(current)
+            setDraft({
+              executable: typeof profile.executable === 'string' && profile.executable.length > 0 ? profile.executable : 'agy',
+              cwd: typeof profile.cwd === 'string' ? profile.cwd : '',
+              model: typeof profile.model === 'string' && profile.model.length > 0 ? profile.model : 'gemini-4-neon-high',
+              authMethod: typeof profile.authMethod === 'string' ? profile.authMethod : '',
+              requestTimeoutMs: String(Number.isFinite(profile.requestTimeoutMs) ? profile.requestTimeoutMs : 180000),
+              shutdownGraceMs: String(Number.isFinite(profile.shutdownGraceMs) ? profile.shutdownGraceMs : 5000),
+            })
+            setStatus(null)
+          } catch {
+            if (live && currentRequest === request) setStatus('configLoadFailed')
+          } finally {
+            if (live && currentRequest === request) setLoading(false)
+          }
+        }
+        void refresh()
+        return () => { live = false }
+      }, [ops, provider.settingsNs, pathKey])
+      if (!draft) {
+        return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
+          h('legend', null, t('configTitle')),
+          loading ? message(t('loading')) : message(t('configLoadFailed'), true))
+      }
+      const disabled = loading || saving || !snapshot?.writable
+      const fieldHelp = { model: 'modelHelp', authMethod: 'authMethodHelp' }
+      const field = (name, type = 'text', extra = {}) => {
+        const helpKey = fieldHelp[name]
+        const helpId = helpKey ? `antigravity-config-${name}-help` : undefined
+        return h('label', { key: name, style: stack },
+          t(name), h('input', {
+            ...extra, id: `antigravity-config-${name}`, name, type, value: draft[name], disabled, style: control,
+            'aria-describedby': helpId,
+            onChange: event => { setDraft(current => ({ ...current, [name]: event.target.value })); setStatus(null) },
+          }),
+          helpKey ? h('span', { id: helpId, style: note }, t(helpKey)) : null)
+      }
+      async function save() {
+        if (disabled) return
+        const model = draft.model.trim()
+        const timeout = Number(draft.requestTimeoutMs)
+        const grace = Number(draft.shutdownGraceMs)
+        if (!model) { setStatus('configInvalidModel'); return }
+        if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 2147483647) { setStatus('configInvalidTimeout'); return }
+        if (!Number.isInteger(grace) || grace < 100 || grace > 2147483647) { setStatus('configInvalidGrace'); return }
+        const values = {
+          executable: draft.executable.trim() || 'agy', cwd: draft.cwd.trim(), model,
+          authMethod: draft.authMethod.trim(), requestTimeoutMs: timeout, shutdownGraceMs: grace,
+        }
+        const original = profileAt(snapshot.view, provider.settingsPath)
+        const defaults = { executable: 'agy', cwd: '', model: 'gemini-4-neon-high', authMethod: '', requestTimeoutMs: 180000, shutdownGraceMs: 5000 }
+        const numeric = new Set(['requestTimeoutMs', 'shutdownGraceMs'])
+        const comparable = (name, value) => numeric.has(name) ? Number(value ?? defaults[name]) : value ?? defaults[name]
+        const changed = Object.fromEntries(Object.entries(values).filter(([name, value]) =>
+          comparable(name, value) !== comparable(name, original[name])))
+        const operations = Object.entries(changed).map(([name, value]) => ({ op: 'set', path: [name], value }))
+        if (operations.length === 0) { setStatus('configSaved'); return }
+        setSaving(true)
+        setStatus(null)
+        try {
+          let current = snapshot
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (!current.writable) throw new Error('settings/read-only')
+            const result = await ops.mutate(provider.settingsNs, operations, current.view.revision)
+            if (result.ok) {
+              setSnapshot({ writable: true, view: result.value })
+              setStatus('configSaved')
+              return
+            }
+            if (result.error?.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error?.code ?? 'settings/write-failed')
+            current = await ops.readSettings(provider)
+            setSnapshot(current)
+            const latest = profileAt(current.view, provider.settingsPath)
+            const overlaps = Object.keys(changed).some(name => {
+              const actual = comparable(name, latest[name])
+              return actual !== comparable(name, original[name]) && actual !== comparable(name, changed[name])
+            })
+            if (overlaps) { setStatus('configConflict'); return }
+          }
+        } catch (error) {
+          setStatus(error?.message === 'settings/read-only' ? 'configReadOnly'
+            : error?.message === 'settings/conflict' ? 'configConflict' : 'configSaveFailed')
+        } finally { setSaving(false) }
+      }
+      return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
+        h('legend', null, t('configTitle')),
+        h('p', { style: note }, t('configDescription')),
+        field('executable'), field('cwd'), field('model'), field('authMethod'),
+        field('requestTimeoutMs', 'number', { min: 1000, max: 2147483647, step: 1 }),
+        field('shutdownGraceMs', 'number', { min: 100, max: 2147483647, step: 1 }),
+        status ? message(t(status), status !== 'configSaved') : null,
+        h('div', { style: actions }, button(saving ? t('configSaving') : t('saveConfig'), { disabled, onClick: save })),
+        !snapshot.writable ? message(t('configReadOnly')) : null)
+    }
+
+    function profileAt(view, path) {
+      let value = view?.value
+      for (const key of path) value = value?.[key]
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+    }
+
     function Models({ ops, provider, t, refreshKey }) {
       const [catalog, setCatalog] = useState([])
       const [snapshot, setSnapshot] = useState(null)
@@ -332,11 +477,12 @@ window.__ModuleLoader__.load({
       const [refreshKey, setRefreshKey] = useState(0)
       if (!ops || !provider || provider.provider !== 'antigravity') return null
       return h('div', { style: stack },
+        h(ConfigEditor, { ops, provider, t }),
         h(Login, { ops, t, onSuccess: () => setRefreshKey(n => n + 1) }),
         h(Models, { key: JSON.stringify([provider.settingsNs, ...provider.settingsPath]), provider, ops, t, refreshKey }))
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.antigravity', 'remote.settings'],
+      inject: ['slots', 'locale', 'remote', 'remote.settings'],
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries), 'Antigravity settings translations')
         const disposeRemote = await ctx.remote.$mount(contribution)

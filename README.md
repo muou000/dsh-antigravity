@@ -16,7 +16,7 @@
 ## 环境要求
 
 - 在运行 DSH Host 的机器上安装 Antigravity CLI（`agy`），版本需支持 ACP 协议版本 1。
-- DSH Host 能通过 `PATH` 找到 `agy`；否则在插件设置中把 **executable** 指向可执行文件完整路径。
+- DSH Host 能通过 `PATH` 找到 `agy`；否则打开 **设置 → 模型 → Antigravity**，在运行配置中填写 **executable** 的完整路径。工作目录、默认模型、认证方式、请求超时和退出宽限期也可在同一处设置。
 - 账号需具备 Antigravity 访问权限。浏览器授权成功后，凭据由 Host 系统用户下的 `agy` 管理。
 - 如果模型列表为空，请检查模型开关、`agy` 路径和账号权限。登录成功后，插件会重新获取模型目录。
 

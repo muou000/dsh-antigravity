@@ -18,7 +18,7 @@ import {
 export const name = 'llm-antigravity'
 export const inject = ['llm', 'subprocess', 'attachments']
 
-const PLUGIN_VERSION = '0.3.1'
+const PLUGIN_VERSION = '0.3.2'
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1

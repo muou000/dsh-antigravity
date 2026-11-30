@@ -1,3 +1,4 @@
+import { Context } from '@deepseek-ai/cordis'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { webcrypto } from 'node:crypto'
@@ -11,7 +12,10 @@ const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 const provider = { provider: 'antigravity', settingsNs: 'llm-antigravity', settingsPath: [] }
 const ok = value => ({ ok: true, value })
 const fail = code => ({ ok: false, error: { code } })
-const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: { disabledModels } })
+const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: {
+  executable: 'agy', cwd: '', model: 'gemini-4-neon-high', authMethod: '',
+  requestTimeoutMs: 180000, shutdownGraceMs: 5000, disabledModels,
+} })
 const settingsView = (revision, disabled) => ok({ writable: true, namespaces: [view(revision, disabled)] })
 const catalog = [{ id: 'a', name: 'Model A' }, { id: 'b', name: 'Model B' }]
 const authUrl = 'https://accounts.google.com/o/oauth2/auth?state=test'
@@ -68,17 +72,22 @@ function hookFixture() {
   return { react, component }
 }
 
-async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
-  const { react, component } = hookFixture()
-  let factory, entry, dictionary
+async function loadPlugin(react) {
+  let factory
   const globals = { URL, crypto: webcrypto, Date, setTimeout, clearTimeout }
   const window = { ...globals, __ModuleLoader__: { load(module) { factory = module.factory } } }
   runInNewContext(source, { window, ...globals })
-  const plugin = await factory(name => {
+  return await factory(name => {
     if (name === 'react') return react
     if (name === 'zod') return zod
     assert.fail(`unexpected browser module: ${name}`)
   })
+}
+
+async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
+  const { react, component } = hookFixture()
+  let entry, dictionary
+  const plugin = await loadPlugin(react)
   const events = []
   await plugin.apply({
     remote: {
@@ -115,16 +124,196 @@ async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
   } }
 }
 
+test('renders and saves Antigravity runtime settings in its provider card', async t => {
+  let revision = 1
+  const writes = []
+  const settings = {
+    describe: async () => settingsView(revision, []),
+    mutate: async (_namespace, operations, expectedRevision) => {
+      writes.push({ operations, expectedRevision })
+      revision += 1
+      return ok(view(revision, []))
+    },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  let tree = await editor.settle()
+  for (const name of ['executable', 'cwd', 'model', 'authMethod', 'requestTimeoutMs', 'shutdownGraceMs']) {
+    one(tree, element => element.type === 'input' && element.props.name === name)
+  }
+  for (const [name, value] of Object.entries({
+    executable: 'C:\\tools\\agy.exe', cwd: 'C:\\workspace', model: 'gemini-4-neon-low',
+    authMethod: 'oauth', requestTimeoutMs: '60000', shutdownGraceMs: '2000',
+  })) {
+    one(tree, element => element.type === 'input' && element.props.name === name).props.onChange({ target: { value } })
+  }
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].expectedRevision, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].operations)), [
+    { op: 'set', path: ['executable'], value: 'C:\\tools\\agy.exe' },
+    { op: 'set', path: ['cwd'], value: 'C:\\workspace' },
+    { op: 'set', path: ['model'], value: 'gemini-4-neon-low' },
+    { op: 'set', path: ['authMethod'], value: 'oauth' },
+    { op: 'set', path: ['requestTimeoutMs'], value: 60000 },
+    { op: 'set', path: ['shutdownGraceMs'], value: 2000 },
+  ])
+})
+
+
+test('retries a runtime settings save once after a revision conflict', async t => {
+  let reads = 0
+  const writes = []
+  const settings = {
+    describe: async () => settingsView(++reads, []),
+    mutate: async (_namespace, operations, expectedRevision) => {
+      writes.push({ operations, expectedRevision })
+      return writes.length === 1 ? fail('settings/conflict') : ok(view(3, []))
+    },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  let tree = await editor.settle()
+  one(tree, element => element.type === 'input' && element.props.name === 'model').props.onChange({ target: { value: 'gemini-4-neon-low' } })
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.deepEqual(writes.map(write => write.expectedRevision), [1, 2])
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].operations)), JSON.parse(JSON.stringify(writes[1].operations)))
+  assert.ok(hasText(editor.render(), text.configSaved))
+})
+
+test('asks before overwriting a runtime field changed elsewhere', async t => {
+  let reads = 0
+  const writes = []
+  const settings = {
+    describe: async () => {
+      const snapshot = view(++reads, [])
+      if (reads > 1) snapshot.value.model = 'external-model'
+      return ok({ writable: true, namespaces: [snapshot] })
+    },
+    mutate: async (_namespace, operations, expectedRevision) => {
+      writes.push({ operations, expectedRevision })
+      return writes.length === 1 ? fail('settings/conflict') : ok(view(3, []))
+    },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  let tree = await editor.settle()
+  one(tree, element => element.type === 'input' && element.props.name === 'model').props.onChange({ target: { value: 'gemini-4-neon-low' } })
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.equal(writes.length, 1)
+  assert.ok(hasText(editor.render(), text.configConflict))
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.deepEqual(writes.map(write => write.expectedRevision), [1, 2])
+  assert.ok(hasText(editor.render(), text.configSaved))
+})
+
+test('saves cleared optional runtime fields as empty values', async t => {
+  const original = view(1, [])
+  original.value.cwd = 'C:\\old-workspace'
+  original.value.authMethod = 'oauth'
+  const writes = []
+  const settings = {
+    describe: async () => ok({ writable: true, namespaces: [original] }),
+    mutate: async (_namespace, operations) => { writes.push(operations); return ok(view(2, [])) },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  let tree = await editor.settle()
+  for (const name of ['cwd', 'authMethod']) {
+    one(tree, element => element.type === 'input' && element.props.name === name).props.onChange({ target: { value: '' } })
+  }
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0])), [
+    { op: 'set', path: ['cwd'], value: '' },
+    { op: 'set', path: ['authMethod'], value: '' },
+  ])
+})
+
+test('rejects an out-of-range request timeout without writing', async t => {
+  let writes = 0
+  const settings = {
+    describe: async () => settingsView(1, []),
+    mutate: async () => { writes += 1; return ok(view(2, [])) },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  let tree = await editor.settle()
+  one(tree, element => element.type === 'input' && element.props.name === 'requestTimeoutMs').props.onChange({ target: { value: '999' } })
+  tree = editor.render()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.equal(writes, 0)
+  assert.ok(hasText(editor.render(), text.configInvalidTimeout))
+})
+
+test('does not write runtime settings when nothing changed', async t => {
+  let writes = 0
+  const settings = {
+    describe: async () => settingsView(1, []),
+    mutate: async () => { writes += 1; return ok(view(2, [])) },
+  }
+  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
+  const editor = section('ConfigEditor')
+  const tree = await editor.settle()
+  await button(tree, text.saveConfig).props.onClick()
+  assert.equal(writes, 0)
+  assert.ok(hasText(editor.render(), text.configSaved))
+})
+
 test('awaits remote mount before binding or registering the card', async t => {
   const { events } = await mount(t)
   assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the card')
   assert.ok(events.includes('bind') && events.includes('register'))
 })
 
-test('declares every remote namespace used by the client plugin', async t => {
-  const { inject } = await mount(t)
-  assert.ok(inject.includes('remote.antigravity'))
+test('does not depend on the remote namespace it mounts itself', async t => {
+  const { inject, events } = await mount(t)
   assert.ok(inject.includes('remote.settings'))
+  assert.ok(!inject.includes('remote.antigravity'))
+  assert.ok(events.indexOf('mount') < events.indexOf('bind'))
+})
+
+test('activates through Cordis after mounting its own remote namespace', async t => {
+  const plugin = await loadPlugin(hookFixture().react)
+  const ctx = new Context()
+  const events = []
+  const registrations = []
+  const api = {}
+
+  ctx.provide('slots', {
+    inject(_slot, register) { register() },
+    register(options, component) { events.push('register'); registrations.push({ options, component }) },
+  })
+  ctx.provide('locale', { register() {}, bind: () => key => key })
+  ctx.provide('remote.settings', {})
+  ctx.provide('remote', {
+    async $mount(contribution) {
+      assert.ok(contribution.descriptors.length > 0)
+      events.push('mount')
+      const fiber = ctx.plugin({
+        name: 'remote.antigravity',
+        apply(namespaceCtx) { namespaceCtx.provide('remote.antigravity', api) },
+      })
+      await fiber.await()
+      return () => fiber.dispose()
+    },
+    get antigravity() { events.push('bind'); return ctx.get('remote.antigravity') },
+    $on(event) { assert.equal(event, 'settings/document-updated'); return () => {} },
+  })
+
+  const fiber = ctx.plugin(plugin)
+  t.after(() => fiber.dispose())
+  await fiber.await()
+
+  assert.equal(registrations.length, 1, 'Cordis activation registers the settings card')
+  assert.equal(registrations[0].options.name, 'settings.models.provider-card')
+  assert.equal(registrations[0].options.key, provider.settingsNs)
+  assert.ok(events.indexOf('mount') < events.indexOf('bind'))
+  assert.ok(events.indexOf('bind') < events.indexOf('register'))
 })
 
 test('the browser mounts the same wire types and method signatures as the Host', async t => {

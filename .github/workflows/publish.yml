@@ -2,7 +2,7 @@ name: Publish to npm
 
 # Publishes @muou000/dsh-antigravity when a GitHub Release is published, or
 # manually from the Actions tab. The package version in package.json is the
-# source of truth; release tags must be v<version> (for example v0.3.1).
+# source of truth; release tags must be v<version> (for example v0.3.2).
 #
 # Authentication: set the NPM_TOKEN repository secret (granular access token
 # with read/write access to @muou000) for the first publish. After configuring
