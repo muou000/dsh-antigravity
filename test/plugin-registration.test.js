@@ -7,6 +7,8 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
   const disposed = []
   const ctx = {
     subprocess,
+    // The Remote contract is tested separately with a real Cordis scope.
+    plugin() {},
     fiber: { entry: { options: { id: 'muou000/dsh-antigravity' } } },
     llm: {
       registerAdapter(providers, adapter) {
@@ -171,4 +173,28 @@ test('loads the model catalog once when the plugin is applied', async () => {
   assert.equal(subprocess.counts.spawn, 1)
   assert.equal(subprocess.counts.resolveExecutable, 1)
   cleanup()
+})
+
+test('model switches update without restarting and apply to stored requests and the default alias', async () => {
+  let disabled = []
+  const subprocess = acpSubprocess()
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+  const cleanup = apply(ctx, { disabledModels: { get: () => disabled } })
+  try {
+    const provider = 'antigravity'
+    const ids = ['gemini-4-neon', 'claude-4-opus']
+    disabled = [...ids, 'retired-model']
+    assert.deepEqual(await adapter.listModels(provider), [])
+    assert.deepEqual((await adapter.settingsModels()).map(model => model.id), ids)
+    for (const model of ['gemini-4-neon', 'gemini-4-neon-high', 'retired-model']) {
+      await assert.rejects(adapter.resolveModel(provider, model), { code: 'MODEL_DISABLED' })
+      await assert.rejects(adapter.stream({ model }).next(), { code: 'MODEL_DISABLED' })
+    }
+    await assert.rejects(adapter.stream({}).next(), { code: 'MODEL_DISABLED' })
+    assert.equal(subprocess.counts.spawn, 1)
+    disabled = ['claude-4-opus']
+    assert.deepEqual((await adapter.listModels(provider)).map(model => model.id), [ids[0]])
+    assert.equal((await adapter.resolveModel(provider, 'gemini-4-neon-high')).id, ids[0])
+  } finally { cleanup() }
 })

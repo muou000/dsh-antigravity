@@ -7,28 +7,18 @@
 
 ## 快速开始
 
-1. 在运行 DSH Host 的机器上完成 agy 登录（按提示完成 Google 授权）：
-
-   ```bash
-   agy acp --login
-   ```
-
-2. 确认账号可以列出模型：
-
-   ```bash
-   agy models
-   ```
-
-3. 在 DSH 中打开 **插件（Plugins）** → **添加插件（Add plugin）**，输入 `@muou000/dsh-antigravity`，安装后启用 **Antigravity 模型供应商**。
-
-4. 在 DSH 的模型选择器中选择供应商 `antigravity`，选择模型和推理级别，然后发送消息。
+1. 在运行 DSH Host 的机器上安装 Antigravity CLI（`agy`）。
+2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型供应商**。
+3. 打开 **设置 → 模型 → Antigravity**，点击 **使用 Google 登录**。完成浏览器授权后，返回设置页，粘贴授权码或完整回调链接并提交。如果浏览器没有自动打开，可以使用页面上的授权链接。已经登录过 `agy` 的用户可以直接管理模型。
+4. 在同一页勾选要启用的模型。开关自动保存，并同步到对话的模型选择器。即使停用了所有模型，也可以随时回到此页重新启用。
+5. 在对话的模型选择器中选择 Antigravity 模型和推理级别，然后发送消息。
 
 ## 环境要求
 
 - 在运行 DSH Host 的机器上安装 Antigravity CLI（`agy`），版本需支持 ACP 协议版本 1。
 - DSH Host 能通过 `PATH` 找到 `agy`；否则在插件设置中把 **executable** 指向可执行文件完整路径。
-- 使用与 DSH Host 相同的系统用户执行 `agy acp --login`，并具备 Antigravity 访问权限。
-- 如果模型列表为空，先在终端执行 `agy models` 确认账号可用。
+- 账号需具备 Antigravity 访问权限。浏览器授权成功后，凭据由 Host 系统用户下的 `agy` 管理。
+- 如果模型列表为空，请检查模型开关、`agy` 路径和账号权限。登录成功后，插件会重新获取模型目录。
 
 ## 安装方法
 
@@ -55,7 +45,7 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 - 注册 `antigravity` 模型供应商，模型通过本机 `agy acp` 的 ACP 接口访问。
 - 模型 ID、名称和顺序由 ACP 提供；ACP 的 `thought_level` 选项映射为 DSH 独立的推理级别选择器。
 - 流式返回文本和思考内容。
-- 支持中断生成、token 用量上报；插件加载时发现一次模型目录并在插件生命周期内复用。
+- 支持中断生成和 token 用量上报。模型目录在插件加载时获取；登录成功或点击「刷新模型」时重新获取。切换模型开关不需要重新发现目录。
 - ACP 目录不可用时回退到 `agy models`，保留原生模型 ID。
 
 ## 目前限制
@@ -65,4 +55,4 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 - 只有 ACP 返回 token 用量时才上报；上下文窗口更新不等同于用量。
 - 模型出现在 `agy models` 或 ACP 目录中，不保证每个 ACP 会话都能选择。
 - 每轮生成都会启动新的 `agy acp` 进程和 ACP 会话，多轮上下文由 DSH 重新拼入提示，不复用 agy 原生会话。
-- 插件不处理登录；认证失败需要在 DSH 外重新执行 `agy acp --login`。
+- 授权码只在当前登录尝试中使用。关闭设置卡片、取消或超时后，如需继续，请重新开始登录。

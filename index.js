@@ -1,6 +1,8 @@
 import { resolve as resolvePath, isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import z from '@deepseek-ai/schemastery'
+import { createLoginManager } from './login-manager.js'
+import { registerAntigravityRemote } from './remote.js'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import {
   findModelOption,
@@ -34,6 +36,7 @@ export const Config = z.object({
   executable: z.string().default(DEFAULT_CONFIG.executable).volatile(),
   cwd: z.string().default(DEFAULT_CONFIG.cwd).volatile(),
   model: z.string().min(1).default(DEFAULT_CONFIG.model).volatile(),
+  disabledModels: z.array(z.string()).default([]).volatile(),
   authMethod: z.string().default(DEFAULT_CONFIG.authMethod).volatile(),
   requestTimeoutMs: z.number().step(1).min(1000).max(2147483647).default(DEFAULT_CONFIG.requestTimeoutMs).volatile(),
   shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
@@ -42,7 +45,8 @@ export const Config = z.object({
     executable: 'agy command or full executable path available to the DSH Host.',
     cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
     model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
-    authMethod: 'Optional ACP authenticate method id. Leave blank unless required; the id must be advertised by the current ACP server. Authenticate the agy account outside DSH.',
+    disabledModels: 'Model IDs disabled in Settings → Models → Antigravity.',
+    authMethod: 'Optional ACP authenticate method ID advertised by the server. To sign in, open Settings → Models → Antigravity.',
     requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
     shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
   },
@@ -50,7 +54,8 @@ export const Config = z.object({
     executable: 'DSH Host 可执行的 agy 命令或程序完整路径。',
     cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
     model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
-    authMethod: '可选的 ACP authenticate 方法 ID。除非服务端要求，否则留空；ID 必须由当前 ACP 服务端公布。agy 账号需在 DSH 外完成认证。',
+    disabledModels: '在「设置 → 模型 → Antigravity」中停用的模型 ID。',
+    authMethod: '可选的 ACP authenticate 方法 ID，必须由服务端公布。请在「设置 → 模型 → Antigravity」中登录。',
     requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
     shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
   },
@@ -72,6 +77,7 @@ function normaliseConfig(input) {
   const executable = unwrapConfigValue(raw.executable)
   const cwd = unwrapConfigValue(raw.cwd)
   const model = unwrapConfigValue(raw.model)
+  const disabledModels = unwrapConfigValue(raw.disabledModels)
   const authMethod = unwrapConfigValue(raw.authMethod)
   const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
   const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
@@ -80,6 +86,7 @@ function normaliseConfig(input) {
       ? executable.trim() : DEFAULT_CONFIG.executable,
     cwd: typeof cwd === 'string' ? cwd : DEFAULT_CONFIG.cwd,
     model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : DEFAULT_CONFIG.model,
+    disabledModels: new Set(Array.isArray(disabledModels) ? disabledModels : []),
     authMethod: typeof authMethod === 'string' ? authMethod.trim() : DEFAULT_CONFIG.authMethod,
     requestTimeoutMs: positiveInteger(requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 1000),
     shutdownGraceMs: positiveInteger(shutdownGraceMs, DEFAULT_CONFIG.shutdownGraceMs, 100),
@@ -572,16 +579,19 @@ class AntigravityAdapter extends LlmAdapter {
     super()
     this.subprocess = subprocess
     this.config = config
-    const catalogConfig = normaliseConfig(config)
-    this.catalog = undefined
-    this.catalogPromise = discoverModels(subprocess, catalogConfig)
-      .then(catalog => {
-        this.catalog = catalog
-        return catalog
-      })
-    // Keep startup discovery failures available to later model queries without
-    // producing an unhandled-rejection warning when no query is made.
+    this.refreshCatalog()
+  }
+
+  refreshCatalog() {
+    this.catalogPromise = discoverModels(this.subprocess, this.currentConfig())
+    // Keep failures available to consumers without an unhandled rejection if
+    // the provider card and model picker are both closed.
     void this.catalogPromise.catch(() => {})
+  }
+
+  async settingsModels() {
+    const { models } = await this.catalogPromise
+    return models.map(({ id, name }) => ({ id, name }))
   }
 
   currentConfig() {
@@ -594,7 +604,9 @@ class AntigravityAdapter extends LlmAdapter {
 
   async listModels(provider) {
     const { models } = await this.catalogPromise
-    return models.map(model => ({ provider, ...model, inputModalities: ['text'] }))
+    const { disabledModels } = this.currentConfig()
+    return models.filter(model => !disabledModels.has(model.id))
+      .map(model => ({ provider, ...model, inputModalities: ['text'] }))
   }
 
   async resolveModel(provider, model) {
@@ -606,6 +618,10 @@ class AntigravityAdapter extends LlmAdapter {
       DEFAULT_MODEL,
       defaultModelId,
     )
+    const { disabledModels } = this.currentConfig()
+    if (disabledModels.has(model) || disabledModels.has(info?.id)) {
+      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Models.`, 'MODEL_DISABLED')
+    }
     return {
       provider,
       id: info?.id ?? model,
@@ -621,7 +637,7 @@ class AntigravityAdapter extends LlmAdapter {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
     }
-    await this.catalogPromise
+    const { id: selectedModel } = await this.resolveModel(PROVIDER, options.model || config.model)
 
     let client
     let sessionId
@@ -690,7 +706,7 @@ class AntigravityAdapter extends LlmAdapter {
             .join(', ')
           const suffix = advertised.length > 0 ? ` Available methods: ${advertised}.` : ''
           throw new LlmError(
-            `Antigravity requires authentication. Authenticate the agy account outside DSH, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
+            `Antigravity requires authentication. Sign in under Settings → Models → Antigravity, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
             'AUTH',
           )
         }
@@ -702,17 +718,6 @@ class AntigravityAdapter extends LlmAdapter {
       }
       closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
 
-      const requestedModel = options.model || config.model
-      const catalog = this.catalog
-      const catalogModels = catalog?.models
-      const resolution = resolveCatalogModel(catalogModels, requestedModel)
-      const defaultAlias = resolveDefaultAlias(
-        catalogModels,
-        requestedModel,
-        DEFAULT_MODEL,
-        catalog?.defaultModelId,
-      )?.id
-      const selectedModel = resolution?.model?.id ?? defaultAlias ?? requestedModel
       const selectedEffort = options.reasoningEffort
       const selectedOption = modelOption(created?.configOptions, selectedModel)
       if (!selectedOption) {
@@ -830,19 +835,35 @@ class AntigravityAdapter extends LlmAdapter {
 
 export function apply(ctx, config) {
   const adapter = new AntigravityAdapter(ctx.subprocess, config)
+  const refresh = () => {
+    adapter.refreshCatalog()
+    ctx.emit('llm/models-updated', PROVIDER)
+  }
+  const logins = createLoginManager(ctx.subprocess, () => adapter.currentConfig(), refresh)
   const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
+  let disposeProviders
   try {
-    const disposeProviders = ctx.llm.registerConfigurableProviders([{
+    disposeProviders = ctx.llm.registerConfigurableProviders([{
       provider: PROVIDER,
       displayName: 'Antigravity',
       settingsNs: ctx.fiber.entry?.options.id ?? name,
       settingsPath: [],
     }])
+    registerAntigravityRemote(ctx, {
+      ...logins,
+      models(forceRefresh) {
+        if (forceRefresh) refresh()
+        return adapter.settingsModels()
+      },
+    })
     return () => {
+      logins.dispose()
       disposeProviders()
       disposeAdapter()
     }
   } catch (error) {
+    logins.dispose()
+    disposeProviders?.()
     disposeAdapter()
     throw error
   }

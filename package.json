@@ -1,16 +1,23 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Antigravity ACP model provider for DeepSeek Harness",
   "type": "module",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./typert": "./remote.js"
   },
   "files": [
     "index.js",
     "model-catalog.js",
+    "auth.js",
+    "client.js",
+    "login-manager.js",
+    "remote.js",
     "package.json",
     "cordis.patch.yml",
     "locale/*.json",
@@ -33,11 +40,26 @@
   },
   "dependencies": {
     "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "3.19.0"
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "3.19.0",
+    "zod": "4.6.6"
   },
   "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-models"
+      ]
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-api-gateway": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-loader": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-registry": "0.2.2-rc.5"
   }
 }
