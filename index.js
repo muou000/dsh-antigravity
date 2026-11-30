@@ -1,4 +1,6 @@
-import { resolve as resolvePath, isAbsolute } from 'node:path'
+import { resolve as resolvePath, isAbsolute, basename, dirname, extname } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { Buffer } from 'node:buffer'
 import { createInterface } from 'node:readline'
 import z from '@deepseek-ai/schemastery'
 import { createLoginManager } from './login-manager.js'
@@ -14,9 +16,9 @@ import {
 } from './model-catalog.js'
 
 export const name = 'llm-antigravity'
-export const inject = ['llm', 'subprocess']
+export const inject = ['llm', 'subprocess', 'attachments']
 
-const PLUGIN_VERSION = '0.1.1'
+const PLUGIN_VERSION = '0.3.1'
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1
@@ -132,32 +134,119 @@ class AsyncQueue {
   }
 }
 
-function textOfContent(content) {
-  if (!Array.isArray(content)) return ''
-  return content.map(block => {
-    if (!block || typeof block !== 'object') return ''
-    if (block.type === 'text' || block.type === 'reasoning') return String(block.text ?? '')
-    if (block.type === 'tool-call') {
-      return `[tool call ${String(block.name ?? 'unknown')}] ${String(block.arguments ?? '')}`
-    }
-    if (block.type === 'tool-addition') return `[tool added ${String(block.toolName ?? '')}]`
-    if (block.type === 'tool-removal') return `[tool removed ${String(block.toolName ?? '')}]`
-    if (block.type === 'image') return '[image attachment]'
-    if (block.type === 'file') return '[file attachment]'
-    try { return JSON.stringify(block) } catch { return '[unserializable content]' }
-  }).filter(Boolean).join('\n')
+function textBlock(text) {
+  return { type: 'text', text: String(text ?? '') }
 }
 
-function promptText(options) {
-  const sections = []
-  if (typeof options.system === 'string' && options.system.length > 0) {
-    sections.push(`<system>\n${options.system}\n</system>`)
+function fileResourceLink(text, attachments) {
+  const match = /^\[File ("(?:\\.|[^"\\])*") \((\d+) bytes, sha256:([a-f\d]{8})\): verbatim read-only copy saved at ("(?:\\.|[^"\\])*")\..*\]$/i.exec(text)
+  if (!match) return undefined
+  let name
+  let filePath
+  try {
+    name = JSON.parse(match[1])
+    filePath = JSON.parse(match[4])
+  } catch { return undefined }
+  if (typeof name !== 'string' || typeof filePath !== 'string' || !isAbsolute(filePath)) return undefined
+  const size = Number(match[2])
+  const digest = basename(dirname(filePath))
+  if (!Number.isSafeInteger(size) || !/^[a-f\d]{64}$/i.test(digest) || !digest.toLowerCase().startsWith(match[3].toLowerCase())) return undefined
+  try {
+    const validatedPath = attachments?.fileHostPath?.({ attachmentId: `sha256:${digest}`, name, bytes: size })
+    if (validatedPath !== filePath) return undefined
+  } catch { return undefined }
+  return {
+    type: 'resource_link',
+    uri: pathToFileURL(filePath).href,
+    name,
+    size,
   }
+}
+
+function fileMimeType(name) {
+  const types = {
+    '.c': 'text/x-c', '.csv': 'text/csv', '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.html': 'text/html', '.json': 'application/json', '.md': 'text/markdown',
+    '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg', '.txt': 'text/plain', '.ts': 'text/typescript',
+    '.js': 'text/javascript', '.xml': 'application/xml', '.yaml': 'text/yaml',
+    '.yml': 'text/yaml', '.zip': 'application/zip',
+  }
+  return types[extname(name).toLowerCase()]
+}
+
+function resourceLinkForFile(ref, attachments) {
+  let filePath
+  try { filePath = attachments?.fileHostPath?.(ref) } catch {}
+  if (typeof filePath !== 'string' || !isAbsolute(filePath)) {
+    return textBlock(`[File ${String(ref?.name ?? 'attachment')} is unavailable to the Antigravity execution environment.]`)
+  }
+  const name = String(ref?.name ?? basename(filePath))
+  const size = Number(ref?.bytes)
+  const mimeType = fileMimeType(name)
+  return {
+    type: 'resource_link',
+    uri: pathToFileURL(filePath).href,
+    name,
+    ...(mimeType ? { mimeType } : {}),
+    ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
+  }
+}
+
+async function promptContent(options, attachments, supportsImages, imageTarget) {
+  const content = []
+  const addText = text => content.push(textBlock(text))
+  if (typeof options.system === 'string' && options.system.length > 0) {
+    addText(`<system>\n${options.system}\n</system>`)
+  }
+
   for (const message of options.messages ?? []) {
     const role = typeof message?.role === 'string' ? message.role : 'message'
-    const text = textOfContent(message?.content)
-    if (text.length > 0) sections.push(`<${role}>\n${text}\n</${role}>`)
+    if (!Array.isArray(message?.content) || message.content.length === 0) continue
+    addText(`<${role}>`)
+    for (const block of message.content) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text' || block.type === 'reasoning') {
+        const text = String(block.text ?? '')
+        content.push(fileResourceLink(text, attachments) ?? textBlock(text))
+      } else if (block.type === 'image') {
+        const ref = block.attachment
+        if (block.offloaded === true) {
+          let path
+          try { path = attachments?.imageHostPath?.(ref) } catch {}
+          addText(`[image attachment ${String(ref?.name ?? '')}${path ? `: ${path}` : ''} was offloaded]`)
+          continue
+        }
+        if (!supportsImages) throw new LlmError('The Antigravity ACP agent does not advertise image prompt support.', 'IMAGE_NOT_SUPPORTED')
+        if (!attachments || typeof attachments.readImageRequest !== 'function') {
+          throw new LlmError('The DSH attachment service cannot read image request bytes.', 'ATTACHMENT_UNAVAILABLE')
+        }
+        const target = imageTarget(ref)
+        const requestImage = await attachments.readImageRequest(ref, target, options.signal)
+        if (!(requestImage?.data instanceof Uint8Array) || typeof requestImage.mediaType !== 'string') {
+          throw new LlmError('The DSH attachment service returned an invalid image request.', 'ATTACHMENT_READ_FAILED')
+        }
+        content.push({
+          type: 'image',
+          mimeType: requestImage.mediaType,
+          data: Buffer.from(requestImage.data).toString('base64'),
+        })
+      } else if (block.type === 'file') {
+        content.push(resourceLinkForFile(block.attachment, attachments))
+      } else if (block.type === 'tool-call') {
+        addText(`[tool call ${String(block.name ?? 'unknown')}] ${String(block.arguments ?? '')}`)
+      } else if (block.type === 'tool-addition') {
+        addText(`[tool added ${String(block.toolName ?? '')}]`)
+      } else if (block.type === 'tool-removal') {
+        addText(`[tool removed ${String(block.toolName ?? '')}]`)
+      } else {
+        try { addText(JSON.stringify(block)) } catch { addText('[unserializable content]') }
+      }
+    }
+    addText(`</${role}>`)
   }
+
   if (Array.isArray(options.tools) && options.tools.length > 0) {
     const tools = options.tools.map(tool => {
       const schema = (() => {
@@ -165,10 +254,10 @@ function promptText(options) {
       })()
       return `${tool.name}: ${tool.description}\nparameters: ${schema}`
     }).join('\n')
-    sections.push(`<available-tools>\n${tools}\n</available-tools>`)
+    addText(`<available-tools>\n${tools}\n</available-tools>`)
   }
-  sections.push('Respond to the latest user message. The surrounding role sections are conversation history.')
-  return sections.join('\n\n')
+  addText('Respond to the latest user message. The surrounding role sections are conversation history.')
+  return content
 }
 
 function resolvedCwd(config) {
@@ -428,6 +517,8 @@ async function runAcpModels(subprocess, config) {
         'INVALID_RESPONSE',
       )
     }
+    const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
+    const supportsImages = promptCapabilities?.image === true
     const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
     if (config.authMethod) {
       const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
@@ -491,6 +582,7 @@ async function runAcpModels(subprocess, config) {
     return {
       models: discovered,
       defaultModelId: models.some(model => model.value === currentValue) ? currentValue : undefined,
+      supportsImages,
     }
   } finally {
     if (client && sessionId && closeSupported) {
@@ -505,10 +597,12 @@ async function runAcpModels(subprocess, config) {
 async function discoverModels(subprocess, config) {
   let models
   let defaultModelId
+  let supportsImages = false
   try {
     const catalog = await runAcpModels(subprocess, config)
     models = catalog.models
     defaultModelId = catalog.defaultModelId
+    supportsImages = catalog.supportsImages === true
   } catch (acpError) {
     try {
       models = await runModels(subprocess, config)
@@ -519,7 +613,7 @@ async function discoverModels(subprocess, config) {
       )
     }
   }
-  return { models, defaultModelId }
+  return { models, defaultModelId, supportsImages }
 }
 
 function failureCode(error) {
@@ -575,9 +669,10 @@ function usageOf(usage) {
 }
 
 class AntigravityAdapter extends LlmAdapter {
-  constructor(subprocess, config) {
+  constructor(subprocess, attachments, config) {
     super()
     this.subprocess = subprocess
+    this.attachments = attachments
     this.config = config
     this.refreshCatalog()
   }
@@ -603,14 +698,14 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async listModels(provider) {
-    const { models } = await this.catalogPromise
+    const { models, supportsImages } = await this.catalogPromise
     const { disabledModels } = this.currentConfig()
     return models.filter(model => !disabledModels.has(model.id))
-      .map(model => ({ provider, ...model, inputModalities: ['text'] }))
+      .map(model => ({ provider, ...model, inputModalities: supportsImages ? ['text', 'image'] : ['text'] }))
   }
 
   async resolveModel(provider, model) {
-    const { models, defaultModelId } = await this.catalogPromise
+    const { models, defaultModelId, supportsImages } = await this.catalogPromise
     const resolved = resolveCatalogModel(models, model)
     const info = resolved?.model ?? resolveDefaultAlias(
       models,
@@ -626,7 +721,7 @@ class AntigravityAdapter extends LlmAdapter {
       provider,
       id: info?.id ?? model,
       name: info?.name ?? model,
-      inputModalities: ['text'],
+      inputModalities: supportsImages ? ['text', 'image'] : ['text'],
       ...(info?.reasoning ? { reasoning: info.reasoning } : {}),
     }
   }
@@ -681,6 +776,8 @@ class AntigravityAdapter extends LlmAdapter {
           'INVALID_RESPONSE',
         )
       }
+      const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
+      const supportsImages = promptCapabilities?.image === true
       const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
       if (config.authMethod) {
         const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
@@ -758,9 +855,15 @@ class AntigravityAdapter extends LlmAdapter {
         return
       }
 
+      const promptBlocks = await promptContent(
+        options,
+        this.attachments,
+        supportsImages,
+        ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
+      )
       const promptPromise = client.request('session/prompt', {
         sessionId,
-        prompt: [{ type: 'text', text: promptText(options) }],
+        prompt: promptBlocks,
       }).then(result => {
         updates.push({ kind: 'response', result })
       }).catch(error => {
@@ -834,7 +937,7 @@ class AntigravityAdapter extends LlmAdapter {
 }
 
 export function apply(ctx, config) {
-  const adapter = new AntigravityAdapter(ctx.subprocess, config)
+  const adapter = new AntigravityAdapter(ctx.subprocess, ctx.attachments, config)
   const refresh = () => {
     adapter.refreshCatalog()
     ctx.emit('llm/models-updated', PROVIDER)

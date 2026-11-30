@@ -336,7 +336,7 @@ window.__ModuleLoader__.load({
         h(Models, { key: JSON.stringify([provider.settingsNs, ...provider.settingsPath]), provider, ops, t, refreshKey }))
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.settings'],
+      inject: ['slots', 'locale', 'remote', 'remote.antigravity', 'remote.settings'],
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries), 'Antigravity settings translations')
         const disposeRemote = await ctx.remote.$mount(contribution)

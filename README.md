@@ -44,13 +44,13 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 
 - 注册 `antigravity` 模型供应商，模型通过本机 `agy acp` 的 ACP 接口访问。
 - 模型 ID、名称和顺序由 ACP 提供；ACP 的 `thought_level` 选项映射为 DSH 独立的推理级别选择器。
-- 流式返回文本和思考内容。
+- 支持文本、思考内容和附件输入。图片按模型请求目标读取 DSH 附件服务中的规范字节，并以 ACP image block 发送；只有 ACP server 宣告 image prompt capability 时才公布图片输入能力。
+- 文件附件以 ACP `resource_link` 传递，指向 DSH 提供的只读本机副本；`agy acp` 必须能访问该路径。插件传递的是文件引用，不会把文件字节内联到 ACP prompt。
 - 支持中断生成和 token 用量上报。模型目录在插件加载时获取；登录成功或点击「刷新模型」时重新获取。切换模型开关不需要重新发现目录。
 - ACP 目录不可用时回退到 `agy models`，保留原生模型 ID。
 
 ## 目前限制
 
-- 只发送文本提示；图片和文件会以 `[image attachment]`、`[file attachment]` 占位文字处理，不会上传附件。
 - 工具名称和参数只作为文本写入提示；ACP 工具执行没有桥接到 DSH，因此不会运行原生 DSH 工具。
 - 只有 ACP 返回 token 用量时才上报；上下文窗口更新不等同于用量。
 - 模型出现在 `agy models` 或 ACP 目录中，不保证每个 ACP 会话都能选择。

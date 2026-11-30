@@ -107,7 +107,7 @@ async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
   assert.equal(entry.options.key, provider.settingsNs)
   const parent = component(entry.fn, { ...entry.options.inject(), provider })
   t.after(() => parent.close())
-  return { events, text: dictionary, section(name) {
+  return { events, inject: plugin.inject, text: dictionary, section(name) {
     const el = one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
     const child = component(el.type, el.props)
     t.after(() => child.close())
@@ -119,6 +119,12 @@ test('awaits remote mount before binding or registering the card', async t => {
   const { events } = await mount(t)
   assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the card')
   assert.ok(events.includes('bind') && events.includes('register'))
+})
+
+test('declares every remote namespace used by the client plugin', async t => {
+  const { inject } = await mount(t)
+  assert.ok(inject.includes('remote.antigravity'))
+  assert.ok(inject.includes('remote.settings'))
 })
 
 test('the browser mounts the same wire types and method signatures as the Host', async t => {
