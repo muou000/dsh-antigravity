@@ -265,10 +265,6 @@ function resolvedCwd(config) {
   return isAbsolute(candidate) ? candidate : resolvePath(process.cwd(), candidate)
 }
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
 class AcpClient {
   constructor(handle, timeoutMs) {
     this.handle = handle
@@ -404,13 +400,16 @@ class AcpClient {
     this.failAll(new Error('agy acp closed'))
     try { this.lines?.close() } catch {}
     try { this.handle.stdin?.end() } catch {}
-    let settled = false
-    const done = this.handle.done.then(() => { settled = true }, () => { settled = true })
-    await Promise.race([done, delay(graceMs)])
-    if (!settled) {
-      try { this.handle.terminate() } catch {}
-      try { await this.handle.waitForExit() } catch {}
+    let timer
+    const done = this.handle.done.then(() => true, () => true)
+    const expired = new Promise(resolve => { timer = setTimeout(resolve, graceMs, false) })
+    try {
+      if (await Promise.race([done, expired])) return
+    } finally {
+      clearTimeout(timer)
     }
+    try { this.handle.terminate() } catch {}
+    try { await this.handle.waitForExit() } catch {}
   }
 }
 

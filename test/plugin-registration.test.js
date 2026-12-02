@@ -216,6 +216,41 @@ test('loads the model catalog once when the plugin is applied', async () => {
   cleanup()
 })
 
+test('a clean ACP exit releases the shutdown grace timer', async t => {
+  const graceMs = 321
+  const scheduled = t.mock.method(globalThis, 'setTimeout')
+  const cleared = t.mock.method(globalThis, 'clearTimeout')
+  let adapter
+  const { ctx } = contextFor({ subprocess: acpSubprocess(), onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, { shutdownGraceMs: graceMs }))
+  await adapter.settingsModels()
+
+  for (const call of scheduled.mock.calls.filter(call => call.arguments[1] === graceMs)) {
+    assert.ok(cleared.mock.calls.some(clear => clear.arguments[0] === call.result), 'grace timer still active')
+  }
+})
+
+test('a stalled ACP exit terminates the process after the grace period', async t => {
+  const subprocess = acpSubprocess()
+  const spawn = subprocess.spawn
+  const eof = Promise.withResolvers()
+  let terminations = 0
+  subprocess.spawn = options => {
+    const handle = spawn(options)
+    handle.stdin.end = () => eof.resolve()
+    const terminate = handle.terminate
+    handle.terminate = () => { terminations++; terminate() }
+    return handle
+  }
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+  await eof.promise
+  assert.equal(terminations, 0)
+  await adapter.settingsModels()
+  assert.equal(terminations, 1)
+})
+
 test('setting the full executable path after activation recovers discovery for all consumers', async t => {
   const fullPath = resolve('tools', 'agy')
   let executable = 'agy'
