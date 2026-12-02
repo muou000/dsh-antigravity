@@ -695,14 +695,23 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   refreshCatalog() {
-    this.catalogPromise = discoverModels(this.subprocess, this.currentConfig())
-    // Keep failures available to consumers without an unhandled rejection if
-    // the provider card and model picker are both closed.
-    void this.catalogPromise.catch(() => {})
+    this.catalog = undefined
+    this.catalogFor()
+  }
+
+  catalogFor(config = this.currentConfig()) {
+    const key = JSON.stringify([config.executable, resolvedCwd(config), config.authMethod, config.requestTimeoutMs, config.shutdownGraceMs])
+    if (this.catalog?.key !== key) {
+      const promise = discoverModels(this.subprocess, config)
+      // Discovery starts before any consumer is guaranteed to await it.
+      void promise.catch(() => {})
+      this.catalog = { key, promise }
+    }
+    return this.catalog.promise
   }
 
   async settingsModels() {
-    const { models } = await this.catalogPromise
+    const { models } = await this.catalogFor()
     return models.map(({ id, name }) => ({ id, name }))
   }
 
@@ -715,7 +724,7 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async listModels(provider) {
-    const { models, supportsImages } = await this.catalogPromise
+    const { models, supportsImages } = await this.catalogFor()
     const { disabledModels } = this.currentConfig()
     return models.filter(model => !disabledModels.has(model.id))
       .map(model => ({ provider, ...model, inputModalities: supportsImages ? ['text', 'image'] : ['text'] }))
@@ -726,8 +735,15 @@ class AntigravityAdapter extends LlmAdapter {
     return route.metadata
   }
 
-  async resolveRoute(provider, model, signal) {
-    const { models, defaultModelId, supportsImages } = await waitForCatalog(this.catalogPromise, signal)
+  async prepareCall(provider, model, signal) {
+    const config = this.currentConfig()
+    const catalog = this.catalogFor(config)
+    const route = await this.resolveRoute(provider, model, signal, catalog)
+    return { model: route.metadata, stream: options => this.stream(options, config, catalog) }
+  }
+
+  async resolveRoute(provider, model, signal, catalog = this.catalogFor()) {
+    const { models, defaultModelId, supportsImages } = await waitForCatalog(catalog, signal)
     const resolved = resolveCatalogModel(models, model)
     const info = resolved?.model ?? resolveDefaultAlias(
       models,
@@ -751,8 +767,7 @@ class AntigravityAdapter extends LlmAdapter {
     }
   }
 
-  async *stream(options) {
-    const config = this.currentConfig()
+  async *stream(options, config = this.currentConfig(), catalog) {
     if (options.signal?.aborted) {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
@@ -766,7 +781,7 @@ class AntigravityAdapter extends LlmAdapter {
     let cancelled = false
     let abortHandler
     try {
-      const { selectedModel } = await this.resolveRoute(PROVIDER, options.model || config.model, options.signal)
+      const { selectedModel } = await this.resolveRoute(PROVIDER, options.model || config.model, options.signal, catalog ?? this.catalogFor(config))
       options.signal?.throwIfAborted()
       const spawned = await spawnAcp(this.subprocess, config, options.signal)
       client = spawned.client

@@ -216,6 +216,38 @@ test('loads the model catalog once when the plugin is applied', async () => {
   cleanup()
 })
 
+test('setting the full executable path after activation recovers discovery for all consumers', async t => {
+  const fullPath = resolve('tools', 'agy')
+  let executable = 'agy'
+  const lookups = []
+  const subprocess = acpSubprocess()
+  subprocess.resolveExecutable = async command => {
+    lookups.push(command)
+    if (command !== fullPath) throw new Error('agy not on PATH')
+    return 'agy'
+  }
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, { executable: { get: () => executable }, shutdownGraceMs: 100 }))
+  await assert.rejects(adapter.listModels('antigravity'), { code: 'DISCOVERY_FAILED' })
+
+  executable = fullPath
+  const model = 'gemini-4-neon'
+  const [prepared, settings, listed] = await Promise.all([
+    adapter.prepareCall('antigravity', model), adapter.settingsModels(), adapter.listModels('antigravity'),
+  ])
+  assert.equal(prepared.model.id, model)
+  assert.equal(settings[0].id, model)
+  assert.equal(listed[0].id, model)
+  assert.equal(lookups.filter(path => path === fullPath).length, 1)
+  assert.equal(subprocess.counts.spawn, 1)
+
+  executable = 'agy'
+  const chunks = await Array.fromAsync(prepared.stream({ model, messages: [question] }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(lookups.at(-1), fullPath)
+})
+
 test('cancelling a catalog waiter settles preparation and streaming while discovery continues', async t => {
   const subprocess = acpSubprocess()
   const gate = Promise.withResolvers()
