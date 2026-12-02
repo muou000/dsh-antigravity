@@ -31,7 +31,7 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
   return { ctx, disposed }
 }
 
-function acpSubprocess({ supportsImages = true, onPrompt } = {}) {
+function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel } = {}) {
   let spawnCount = 0
   let resolveExecutableCount = 0
   const modelValues = [
@@ -83,7 +83,31 @@ function acpSubprocess({ supportsImages = true, onPrompt } = {}) {
         stdout.end()
         resolveDone({ exitCode: 0 })
       }
-      const respond = message => {
+      const send = message => {
+        if (!ended) stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+      }
+      let requestId = 0
+      const pending = new Map()
+      const peer = {
+        notify(method, params) { send({ method, params }) },
+        request(method, params) {
+          const id = `fixture-${++requestId}`
+          return new Promise(resolve => {
+            pending.set(id, resolve)
+            send({ id, method, params })
+          })
+        },
+      }
+      const respond = async message => {
+        if (!message.method) {
+          pending.get(message.id)?.(message.result)
+          pending.delete(message.id)
+          return
+        }
+        if (message.method === 'session/cancel') {
+          onCancel?.(message.params)
+          return
+        }
         let result = {}
         if (message.method === 'initialize') {
           result = {
@@ -95,20 +119,25 @@ function acpSubprocess({ supportsImages = true, onPrompt } = {}) {
             authMethods: [],
           }
         } else if (message.method === 'session/new') {
+          if (onSessionNew) await onSessionNew(message.params, peer)
           result = { sessionId: 'discovery-session', configOptions: configOptions('gemini-4-neon') }
         } else if (message.method === 'session/set_config_option') {
           result = { configOptions: configOptions(message.params.value) }
         } else if (message.method === 'session/prompt') {
-          onPrompt?.(message.params)
+          const scripted = onPrompt?.(message.params, peer)
+          if (scripted) await scripted
           result = { stopReason: 'end_turn' }
         }
-        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result })}\n`)
+        send({ id: message.id, result })
       }
       return {
         stdin: {
           write(data) {
             for (const line of String(data).split(/\r?\n/).filter(Boolean)) {
-              queueMicrotask(() => respond(JSON.parse(line)))
+              const message = JSON.parse(line)
+              queueMicrotask(() => respond(message).catch(error => {
+                send({ id: message.id, error: { code: -32603, message: String(error.stack ?? error) } })
+              }))
             }
             return true
           },
@@ -297,4 +326,196 @@ test('model switches update without restarting and apply to stored requests and 
     assert.deepEqual((await adapter.listModels(provider)).map(model => model.id), [ids[0]])
     assert.equal((await adapter.resolveModel(provider, 'gemini-4-neon-high')).id, ids[0])
   } finally { cleanup() }
+})
+
+const marker = {
+  name: 'read_marker',
+  description: 'Return the synthetic marker at a numbered position.',
+  parameters: { type: 'object', properties: { position: { type: 'integer' } }, required: ['position'] },
+}
+const question = { role: 'user', content: [{ type: 'text', text: 'Read marker 7.' }] }
+
+function registerFixture(t, hooks) {
+  let adapter
+  const { ctx } = contextFor({ subprocess: acpSubprocess(hooks), onAdapter(value) { adapter = value } })
+  t.after(apply(ctx, { requestTimeoutMs: 3000, shutdownGraceMs: 100 }))
+  return adapter
+}
+
+function mcpPost(server, method, params, id = 1) {
+  return fetch(server.url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', ...(id === null ? {} : { id }), method, params }),
+    signal: AbortSignal.timeout(3000),
+  })
+}
+
+async function discoverTools(server) {
+  const initialized = await mcpPost(server, 'initialize', {
+    protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test-agy', version: '1' },
+  })
+  assert.ok((await initialized.json()).result.capabilities.tools)
+  const notified = await mcpPost(server, 'notifications/initialized', {}, null)
+  assert.ok(notified.ok)
+  const listed = await mcpPost(server, 'tools/list', {})
+  return (await listed.json()).result.tools
+}
+
+async function turn(adapter, options = {}) {
+  const chunks = []
+  for await (const chunk of adapter.stream({ model: 'gemini-4-neon', messages: [question], ...options })) chunks.push(chunk)
+  return chunks
+}
+
+test('opens no MCP server for catalog discovery or a turn without tools', async t => {
+  const servers = []
+  const adapter = registerFixture(t, { onSessionNew({ mcpServers }) { servers.push(mcpServers) } })
+  const chunks = await turn(adapter)
+  assert.deepEqual(servers, [[], []])
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('a qualified MCP tool gets one native DSH call, and its result or error reaches the next turn', async t => {
+  const catalogs = []
+  const prompts = []
+  const cancelled = []
+  let endpoint, pendingCall
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if (!mcpServers.length) return
+      assert.equal(mcpServers.length, 1)
+      endpoint = mcpServers[0]
+      assert.equal(endpoint.type, 'http')
+      assert.equal(new URL(endpoint.url).hostname, '127.0.0.1')
+      assert.ok(endpoint.headers.some(h => h.name.toLowerCase() === 'authorization' && h.value.length))
+      catalogs.push(await discoverTools(endpoint))
+    },
+    async onPrompt({ sessionId, prompt }, peer) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      if (prompts.length > 1) return
+      const name = `mcp_${endpoint.name}_${marker.name}`
+      const options = [
+        { optionId: 'persist', kind: 'allow_always', name: 'Always allow' },
+        { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+        { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+      ]
+      const toolCall = { sessionUpdate: 'tool_call_update', toolCallId: 'acp-id', name, args: {}, status: 'pending', kind: 'other', title: `Run ${name}`, rawInput: { toolSummary: 'Read marker' } }
+      const permission = async (overrides = {}) => (await peer.request('session/request_permission', { sessionId, toolCall, options, ...overrides })).outcome
+      for (const invalid of [
+        { sessionId: 'different-session' },
+        { toolCall: { ...toolCall, name: 'shell' } },
+        { toolCall: { ...toolCall, name: `${name}_extra` } },
+        { options: options.filter(o => o.kind !== 'allow_once') },
+      ]) {
+        const denied = await permission(invalid)
+        assert.ok(denied.outcome === 'cancelled' || (denied.outcome === 'selected' && denied.optionId === 'deny'))
+      }
+      assert.deepEqual(await permission(), { outcome: 'selected', optionId: 'once' })
+      // agy waits for tools/call. DSH can deliver the real result only on its next turn.
+      pendingCall = mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 7 } })
+        .then(response => response.arrayBuffer()).catch(() => {})
+      await pendingCall
+    },
+    onCancel(params) { cancelled.push(params.sessionId) },
+  })
+
+  const first = await turn(adapter, { tools: [marker] })
+  assert.deepEqual(catalogs[0], [{ name: marker.name, description: marker.description, inputSchema: marker.parameters }])
+  assert.deepEqual(cancelled, ['discovery-session'])
+  const blocks = first.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+  assert.equal(blocks.length, 1)
+  const { block, index } = blocks[0]
+  assert.ok(typeof block.id === 'string' && block.id.length)
+  assert.equal(block.name, marker.name)
+  assert.deepEqual(JSON.parse(block.arguments), { position: 7 })
+  assert.ok(first.some(chunk => chunk.type === 'block-start' && chunk.index === index && chunk.blockType === 'tool-call'))
+  const deltas = first.filter(chunk => chunk.type === 'tool-call-delta' && chunk.index === index)
+  assert.equal(deltas[0].id, block.id)
+  assert.equal(deltas[0].name, block.name)
+  assert.equal(deltas.map(delta => delta.argumentsDelta).join(''), block.arguments)
+  assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  await pendingCall
+
+  for (const [isError, text] of [[false, 'Synthetic marker 7.'], [true, 'Marker lookup failed.'], [false, '']]) {
+    const content = text ? [{ type: 'text', text }] : []
+    const next = await turn(adapter, { tools: [marker], messages: [question, { role: 'assistant', content: [block] },
+      { role: 'tool', toolCallId: block.id, isError, content }] })
+    const history = prompts.at(-1)
+    assert.ok(history.includes(block.name) && history.includes(block.arguments))
+    assert.equal(history.split(block.id).length - 1, 2)
+    assert.ok(history.includes(`isError=${isError}`) && history.includes(text))
+    assert.deepEqual(next.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  }
+})
+
+test('ACP notifications and tool-shaped text remain display content', async t => {
+  let endpoint
+  const fakeCall = JSON.stringify({ name: marker.name, arguments: { position: 12 } })
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    onPrompt({ sessionId }, peer) {
+      const toolCall = { toolCallId: 'fake', name: `mcp_${endpoint.name}_${marker.name}`, rawInput: { position: 12 } }
+      for (const sessionUpdate of ['tool_call', 'tool_call_update']) {
+        peer.notify('session/update', { sessionId, update: { sessionUpdate, ...toolCall } })
+      }
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fakeCall } } })
+    },
+  })
+  const chunks = await turn(adapter, { tools: [marker] })
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block), [{ type: 'text', text: fakeCall }])
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('aborting a tool-enabled prompt releases the endpoint and emits an aborted finish', async t => {
+  const controller = new AbortController()
+  let endpoint
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      endpoint = mcpServers[0]
+      if (endpoint) await discoverTools(endpoint)
+    },
+    onPrompt() { controller.abort() },
+  })
+  const chunks = await turn(adapter, { tools: [marker], signal: controller.signal })
+  assert.deepEqual(chunks.map(chunk => chunk.type), ['finish'])
+  assert.equal(chunks[0].reason.kind, 'aborted')
+  await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
+})
+
+test('user cancellation takes precedence while streaming a native call', async t => {
+  const controller = new AbortController()
+  let endpoint
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      endpoint = mcpServers[0]
+      if (endpoint) await discoverTools(endpoint)
+    },
+    onPrompt() {
+      return mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 1 } }).catch(() => {})
+    },
+  })
+  let finish
+  for await (const chunk of adapter.stream({ model: 'gemini-4-neon', messages: [question], tools: [marker], signal: controller.signal })) {
+    if (chunk.type === 'tool-call-delta') controller.abort()
+    if (chunk.type === 'finish') finish = chunk.reason
+  }
+  assert.equal(finish?.kind, 'aborted')
+})
+
+test('rejects an ignored MCP endpoint before prompting and closes it', async t => {
+  let endpoint, prompts = 0
+  const adapter = registerFixture(t, {
+    onSessionNew({ mcpServers }) { endpoint = mcpServers[0] },
+    onPrompt() { prompts++ },
+  })
+  await assert.rejects(turn(adapter, { tools: [marker] }), { code: 'TOOL_BRIDGE_UNAVAILABLE' })
+  assert.equal(prompts, 0)
+  await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
 })

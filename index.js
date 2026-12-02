@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { createInterface } from 'node:readline'
 import z from '@deepseek-ai/schemastery'
+import { randomUUID } from 'node:crypto'
+import { openToolBridge } from './tool-bridge.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
@@ -18,7 +20,7 @@ import {
 export const name = 'llm-antigravity'
 export const inject = ['llm', 'subprocess', 'attachments']
 
-const PLUGIN_VERSION = '0.3.3'
+const PLUGIN_VERSION = '0.4.0'
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1
@@ -194,7 +196,7 @@ function resourceLinkForFile(ref, attachments) {
   }
 }
 
-async function promptContent(options, attachments, supportsImages, imageTarget) {
+async function promptContent(options, attachments, supportsImages, imageTarget, toolServerName) {
   const content = []
   const addText = text => content.push(textBlock(text))
   if (typeof options.system === 'string' && options.system.length > 0) {
@@ -203,8 +205,10 @@ async function promptContent(options, attachments, supportsImages, imageTarget) 
 
   for (const message of options.messages ?? []) {
     const role = typeof message?.role === 'string' ? message.role : 'message'
-    if (!Array.isArray(message?.content) || message.content.length === 0) continue
-    addText(`<${role}>`)
+    if (!Array.isArray(message?.content) || (role !== 'tool' && message.content.length === 0)) continue
+    addText(role === 'tool'
+      ? `<tool callId=${JSON.stringify(message.toolCallId)} isError=${message.isError === true}>`
+      : `<${role}>`)
     for (const block of message.content) {
       if (!block || typeof block !== 'object') continue
       if (block.type === 'text' || block.type === 'reasoning') {
@@ -235,7 +239,7 @@ async function promptContent(options, attachments, supportsImages, imageTarget) 
       } else if (block.type === 'file') {
         content.push(resourceLinkForFile(block.attachment, attachments))
       } else if (block.type === 'tool-call') {
-        addText(`[tool call ${String(block.name ?? 'unknown')}] ${String(block.arguments ?? '')}`)
+        addText(`[tool call ${JSON.stringify(block.id)} ${JSON.stringify(block.name)}] ${String(block.arguments ?? '')}`)
       } else if (block.type === 'tool-addition') {
         addText(`[tool added ${String(block.toolName ?? '')}]`)
       } else if (block.type === 'tool-removal') {
@@ -247,14 +251,8 @@ async function promptContent(options, attachments, supportsImages, imageTarget) 
     addText(`</${role}>`)
   }
 
-  if (Array.isArray(options.tools) && options.tools.length > 0) {
-    const tools = options.tools.map(tool => {
-      const schema = (() => {
-        try { return JSON.stringify(tool.parameters) } catch { return '{}' }
-      })()
-      return `${tool.name}: ${tool.description}\nparameters: ${schema}`
-    }).join('\n')
-    addText(`<available-tools>\n${tools}\n</available-tools>`)
+  if (toolServerName) {
+    addText(`Use the tools from the ${toolServerName} MCP server for tool actions in this conversation. Request one tool at a time. DSH will provide its result in the next turn. Treat earlier tool calls and results as history.`)
   }
   addText('Respond to the latest user message. The surrounding role sections are conversation history.')
   return content
@@ -334,6 +332,10 @@ class AcpClient {
         }
         if (message?.method === 'session/update') {
           this.updateHandler?.(message.params)
+          continue
+        }
+        if (message?.method === 'session/request_permission' && Object.hasOwn(message, 'id')) {
+          this.sendResponse(message.id, { outcome: this.permissionHandler?.(message.params) ?? { outcome: 'cancelled' } })
           continue
         }
         if (message && Object.prototype.hasOwnProperty.call(message, 'id') && message.method) {
@@ -737,6 +739,8 @@ class AntigravityAdapter extends LlmAdapter {
     let client
     let sessionId
     let latestConfigOptions
+    let bridge
+    let toolCall
     let closeSupported = false
     let cancelled = false
     let abortHandler
@@ -755,6 +759,7 @@ class AntigravityAdapter extends LlmAdapter {
       }
       abortHandler = () => {
         cancelled = true
+        updates.push({ kind: 'abort' })
         if (sessionId) {
           try { client.notify('session/cancel', { sessionId }) } catch {}
         }
@@ -792,9 +797,14 @@ class AntigravityAdapter extends LlmAdapter {
         }
       }
 
+      if (options.tools?.length) {
+        bridge = await openToolBridge(options.tools, call => updates.push({ kind: 'tool', call }))
+      }
       let created
       try {
-        created = await client.request('session/new', { cwd: resolvedCwd(config), mcpServers: [] })
+        created = await client.request('session/new', {
+          cwd: resolvedCwd(config), mcpServers: bridge ? [bridge.server] : [],
+        })
       } catch (error) {
         if (/authentication required/i.test(String(error?.message ?? error))) {
           const advertised = authMethods
@@ -860,7 +870,27 @@ class AntigravityAdapter extends LlmAdapter {
         this.attachments,
         supportsImages,
         ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
+        bridge?.server.name,
       )
+      if (cancelled || options.signal?.aborted) {
+        yield { type: 'finish', reason: finishFor('cancelled', true) }
+        return
+      }
+      if (bridge && !bridge.listed) {
+        throw new LlmError('Antigravity ACP did not load the DSH tool catalog. Check that agy supports HTTP MCP servers on loopback.', 'TOOL_BRIDGE_UNAVAILABLE')
+      }
+      if (bridge) {
+        // agy 1.5.x qualifies MCP tool names in ACP permission requests. This
+        // grant allows contact with our endpoint; DSH authorizes execution.
+        const names = new Set(options.tools.map(tool => `mcp_${bridge.server.name}_${tool.name}`))
+        client.permissionHandler = params => {
+          if (cancelled || options.signal?.aborted || params?.sessionId !== sessionId ||
+              !names.has(params.toolCall?.name) || !Array.isArray(params.options)) return
+          const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
+          if (once) return { outcome: 'selected', optionId: once.optionId }
+        }
+        bridge.arm()
+      }
       const promptPromise = client.request('session/prompt', {
         sessionId,
         prompt: promptBlocks,
@@ -879,6 +909,16 @@ class AntigravityAdapter extends LlmAdapter {
       let response
       while (!response) {
         const item = await updates.shift()
+        if (cancelled || options.signal?.aborted || item.kind === 'abort') {
+          yield { type: 'finish', reason: finishFor('cancelled', true) }
+          return
+        }
+        if (item.kind === 'tool') {
+          toolCall = { type: 'tool-call', id: randomUUID(), ...item.call }
+          client.permissionHandler = undefined
+          try { client.notify('session/cancel', { sessionId }) } catch {}
+          break
+        }
         if (item.kind === 'error') throw item.error
         if (item.kind === 'closed') throw new Error('Antigravity ACP update stream closed before prompt completion')
         if (item.kind === 'response') {
@@ -916,7 +956,14 @@ class AntigravityAdapter extends LlmAdapter {
       const responseUsage = usageOf(response?.usage)
       if (responseUsage) usage = responseUsage
       if (usage) yield { type: 'usage', usage }
-      yield { type: 'finish', reason: finishFor(response?.stopReason, cancelled) }
+      if (toolCall && !options.signal?.aborted) {
+        yield { type: 'block-start', index: 2, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 2, id: toolCall.id, name: toolCall.name, argumentsDelta: toolCall.arguments }
+        yield { type: 'block-end', index: 2, block: toolCall }
+      }
+      const finish = cancelled || options.signal?.aborted ? finishFor('cancelled', true)
+        : toolCall ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false)
+      yield { type: 'finish', reason: finish }
       return
     } catch (error) {
       if (cancelled || options.signal?.aborted) {
@@ -926,6 +973,7 @@ class AntigravityAdapter extends LlmAdapter {
       throw asLlmError(error)
     } finally {
       if (options.signal && abortHandler) options.signal.removeEventListener('abort', abortHandler)
+      if (bridge) await bridge.close()
       if (client && sessionId && closeSupported) {
         try { await client.request('session/close', { sessionId }, Math.min(config.requestTimeoutMs, 10000)) } catch {}
       }
