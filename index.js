@@ -28,7 +28,6 @@ const ACP_PROTOCOL_VERSION = 1
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
 const MAX_DIAGNOSTIC_CHARS = 2048
 const DEFAULT_CONFIG = Object.freeze({
-  executable: 'agy',
   cwd: '',
   model: DEFAULT_MODEL,
   authMethod: '',
@@ -38,7 +37,6 @@ const DEFAULT_CONFIG = Object.freeze({
 
 /** Settings exposed in DSH's generated provider form. */
 export const Config = z.object({
-  executable: z.string().default(DEFAULT_CONFIG.executable).volatile(),
   cwd: z.string().default(DEFAULT_CONFIG.cwd).volatile(),
   model: z.string().min(1).default(DEFAULT_CONFIG.model).volatile(),
   disabledModels: z.array(z.string()).default([]).volatile(),
@@ -47,7 +45,6 @@ export const Config = z.object({
   shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
 }).i18n({
   en: {
-    executable: 'agy command or full executable path available to the DSH Host.',
     cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
     model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
     disabledModels: 'Model IDs disabled in Settings → Built-in plugins → Antigravity.',
@@ -56,7 +53,6 @@ export const Config = z.object({
     shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
   },
   zh: {
-    executable: 'DSH Host 可执行的 agy 命令或程序完整路径。',
     cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
     model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
     disabledModels: '在「设置 → 内置插件 → Antigravity」中停用的模型 ID。',
@@ -79,7 +75,6 @@ function normaliseConfig(input) {
     const number = Number(value)
     return Number.isFinite(number) && number >= minimum ? Math.floor(number) : fallback
   }
-  const executable = unwrapConfigValue(raw.executable)
   const cwd = unwrapConfigValue(raw.cwd)
   const model = unwrapConfigValue(raw.model)
   const disabledModels = unwrapConfigValue(raw.disabledModels)
@@ -87,8 +82,6 @@ function normaliseConfig(input) {
   const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
   const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
   return {
-    executable: typeof executable === 'string' && executable.trim().length > 0
-      ? executable.trim() : DEFAULT_CONFIG.executable,
     cwd: typeof cwd === 'string' ? cwd : DEFAULT_CONFIG.cwd,
     model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : DEFAULT_CONFIG.model,
     disabledModels: new Set(Array.isArray(disabledModels) ? disabledModels : []),
@@ -414,7 +407,7 @@ class AcpClient {
 }
 
 async function spawnAcp(subprocess, config, signal) {
-  const executable = await subprocess.resolveExecutable(config.executable, undefined, signal)
+  const executable = await subprocess.resolveExecutable('agy', undefined, signal)
   const handle = subprocess.spawn({
     argv: [executable, 'acp'],
     cwd: resolvedCwd(config),
@@ -426,7 +419,7 @@ async function spawnAcp(subprocess, config, signal) {
 }
 
 async function runModels(subprocess, config) {
-  const executable = await subprocess.resolveExecutable(config.executable)
+  const executable = await subprocess.resolveExecutable('agy')
   const handle = subprocess.spawn({
     argv: [executable, 'models'],
     cwd: resolvedCwd(config),
@@ -699,7 +692,7 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   catalogFor(config = this.currentConfig()) {
-    const key = JSON.stringify([config.executable, resolvedCwd(config), config.authMethod, config.requestTimeoutMs, config.shutdownGraceMs])
+    const key = JSON.stringify([resolvedCwd(config), config.authMethod, config.requestTimeoutMs, config.shutdownGraceMs])
     if (this.catalog?.key !== key) {
       const promise = discoverModels(this.subprocess, config)
       // Discovery starts before any consumer is guaranteed to await it.

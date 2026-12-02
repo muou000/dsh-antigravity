@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { apply } from '../index.js'
+import { apply, Config } from '../index.js'
 
 function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {} } = {}) {
   const disposed = []
@@ -251,22 +251,28 @@ test('a stalled ACP exit terminates the process after the grace period', async t
   assert.equal(terminations, 1)
 })
 
-test('setting the full executable path after activation recovers discovery for all consumers', async t => {
-  const fullPath = resolve('tools', 'agy')
-  let executable = 'agy'
+test('changing the working directory retries discovery and legacy profiles always launch agy', async t => {
+  const workspace = resolve('workspace')
+  let cwd = resolve('missing-workspace')
   const lookups = []
+  const launches = []
   const subprocess = acpSubprocess()
-  subprocess.resolveExecutable = async command => {
-    lookups.push(command)
-    if (command !== fullPath) throw new Error('agy not on PATH')
-    return 'agy'
+  const spawn = subprocess.spawn
+  subprocess.resolveExecutable = async command => { lookups.push(command); return command }
+  subprocess.spawn = options => {
+    launches.push(options)
+    if (options.cwd !== workspace) throw new Error('working directory not found')
+    return spawn(options)
   }
+  const profile = Config({ executable: 'legacy-agy', shutdownGraceMs: 100 })
+  assert.ok(!Object.hasOwn(Config.dict, 'executable'))
   let adapter
   const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
-  t.after(apply(ctx, { executable: { get: () => executable }, shutdownGraceMs: 100 }))
+  t.after(apply(ctx, { ...profile, cwd: { get: () => cwd } }))
   await assert.rejects(adapter.listModels('antigravity'), { code: 'DISCOVERY_FAILED' })
+  assert.deepEqual(launches.map(options => options.argv), [['agy', 'acp'], ['agy', 'models']])
 
-  executable = fullPath
+  cwd = workspace
   const model = 'gemini-4-neon'
   const [prepared, settings, listed] = await Promise.all([
     adapter.prepareCall('antigravity', model), adapter.settingsModels(), adapter.listModels('antigravity'),
@@ -274,13 +280,13 @@ test('setting the full executable path after activation recovers discovery for a
   assert.equal(prepared.model.id, model)
   assert.equal(settings[0].id, model)
   assert.equal(listed[0].id, model)
-  assert.equal(lookups.filter(path => path === fullPath).length, 1)
   assert.equal(subprocess.counts.spawn, 1)
 
-  executable = 'agy'
+  cwd = resolve('other-workspace')
   const chunks = await Array.fromAsync(prepared.stream({ model, messages: [question] }))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
-  assert.equal(lookups.at(-1), fullPath)
+  assert.equal(launches.at(-1).cwd, workspace)
+  assert.deepEqual(lookups, ['agy', 'agy', 'agy', 'agy'])
 })
 
 test('cancelling a catalog waiter settles preparation and streaming while discovery continues', async t => {

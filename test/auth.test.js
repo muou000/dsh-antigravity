@@ -58,7 +58,7 @@ test('accepts raw codes and validates callback host, path, code and returned sta
 
 test('assembles a URL split across stderr chunks and starts the launcher once', async () => {
   const fake = setup()
-  const pending = beginBrowserLogin(fake.subprocess)
+  const pending = beginBrowserLogin(fake.subprocess, { executable: 'legacy-override' })
   fake.stderr.write(`Sign in ${url.slice(0, -9)}`)
   await tick()
   assert.equal(fake.commands.length, 1)

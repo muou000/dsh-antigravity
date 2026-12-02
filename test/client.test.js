@@ -15,7 +15,7 @@ const provider = { provider: 'antigravity', settingsNs: 'custom-antigravity-entr
 const ok = value => ({ ok: true, value })
 const fail = code => ({ ok: false, error: { code } })
 const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: {
-  executable: 'agy', cwd: '', model: 'gemini-4-neon-high', authMethod: '',
+  cwd: '', model: 'gemini-4-neon-high', authMethod: '',
   requestTimeoutMs: 180000, shutdownGraceMs: 5000, disabledModels,
 } })
 const settingsView = (revision, disabled) => ok({ writable: true, namespaces: [view(revision, disabled)] })
@@ -154,11 +154,12 @@ test('renders and saves Antigravity runtime settings in its standalone tab using
   const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
   const editor = section('ConfigEditor')
   let tree = await editor.settle()
-  for (const name of ['executable', 'cwd', 'model', 'authMethod', 'requestTimeoutMs', 'shutdownGraceMs']) {
+  assert.equal(elements(tree, e => e.props.name === 'executable').length, 0)
+  for (const name of ['cwd', 'model', 'authMethod', 'requestTimeoutMs', 'shutdownGraceMs']) {
     one(tree, element => element.type === 'input' && element.props.name === name)
   }
   for (const [name, value] of Object.entries({
-    executable: 'C:\\tools\\agy.exe', cwd: 'C:\\workspace', model: 'gemini-4-neon-low',
+    cwd: 'C:\\workspace', model: 'gemini-4-neon-low',
     authMethod: 'oauth', requestTimeoutMs: '60000', shutdownGraceMs: '2000',
   })) {
     one(tree, element => element.type === 'input' && element.props.name === name).props.onChange({ target: { value } })
@@ -168,7 +169,6 @@ test('renders and saves Antigravity runtime settings in its standalone tab using
   assert.equal(writes.length, 1)
   assert.equal(writes[0].expectedRevision, 1)
   assert.deepEqual(JSON.parse(JSON.stringify(writes[0].operations)), [
-    { op: 'set', path: ['executable'], value: 'C:\\tools\\agy.exe' },
     { op: 'set', path: ['cwd'], value: 'C:\\workspace' },
     { op: 'set', path: ['model'], value: 'gemini-4-neon-low' },
     { op: 'set', path: ['authMethod'], value: 'oauth' },
@@ -180,7 +180,7 @@ test('renders and saves Antigravity runtime settings in its standalone tab using
 
 test('reads and writes runtime fields and model switches at the Host settings path', async t => {
   const address = { ...provider, settingsPath: ['profiles', 'work'] }
-  const profile = { executable: 'work-agy', disabledModels: ['b'] }
+  const profile = { executable: 'legacy-agy', cwd: 'work', disabledModels: ['b'] }
   const saved = { ns: address.settingsNs, revision: 7, value: { profiles: { work: profile } } }
   const writes = []
   const { section, text } = await mount(t, {
@@ -195,9 +195,11 @@ test('reads and writes runtime fields and model switches at the Host settings pa
     },
   })
   const editor = section('ConfigEditor')
-  const field = one(await editor.settle(), e => e.props.name === 'executable')
-  assert.equal(field.props.value, 'work-agy')
-  field.props.onChange({ target: { value: 'new-agy' } })
+  const tree = await editor.settle()
+  assert.equal(elements(tree, e => e.props.name === 'executable').length, 0)
+  const field = one(tree, e => e.props.name === 'cwd')
+  assert.equal(field.props.value, 'work')
+  field.props.onChange({ target: { value: 'new-work' } })
   await button(editor.render(), text.saveConfig).props.onClick()
   const models = section('Models')
   const rows = switches(await models.settle())
@@ -205,7 +207,7 @@ test('reads and writes runtime fields and model switches at the Host settings pa
   rows[1].props.onChange({ target: { checked: true } })
   await models.settle()
   assert.deepEqual(writes, [
-    { ns: address.settingsNs, path: ['profiles', 'work', 'executable'], revision: 7 },
+    { ns: address.settingsNs, path: ['profiles', 'work', 'cwd'], revision: 7 },
     { ns: address.settingsNs, path: ['profiles', 'work', 'disabledModels'], revision: 8 },
   ])
 })
@@ -411,7 +413,7 @@ test('can start login and retry runtime settings after a failed read', async t =
   await button(login.render(), text.login).props.onClick()
   assert.equal(one(login.render(), e => e.type === 'a').props.href, authUrl)
   button(failed, text.configRetry).props.onClick()
-  assert.equal(one(await editor.settle(), e => e.props.name === 'executable').props.value, 'agy')
+  assert.equal(one(await editor.settle(), e => e.props.name === 'cwd').props.value, '')
   assert.equal(reads, 2)
 })
 

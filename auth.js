@@ -85,7 +85,6 @@ async function scanOutput(stream, onUrl, active) {
 export async function beginBrowserLogin(subprocess, config = {}, options = {}) {
   const cwd = resolve(config.cwd?.trim() || process.cwd())
   const graceMs = config.shutdownGraceMs ?? 5000
-  const executable = config.executable?.trim() || 'agy'
   const timeoutMs = options.timeoutMs ?? config.requestTimeoutMs ?? 180000
   const cancellation = new AbortController()
   const signal = options.signal ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation.signal
@@ -105,7 +104,7 @@ export async function beginBrowserLogin(subprocess, config = {}, options = {}) {
   let timer = setTimeout(() => cancellation.abort(timeout), timeoutMs)
   try {
     checkActive()
-    const program = await subprocess.resolveExecutable(executable, undefined, signal)
+    const program = await subprocess.resolveExecutable('agy', undefined, signal)
     checkActive()
     handle = subprocess.spawn({
       argv: [program, 'acp', '--login'], cwd, graceMs, signal,
@@ -115,7 +114,7 @@ export async function beginBrowserLogin(subprocess, config = {}, options = {}) {
   } catch {
     clearTimeout(timer)
     if (signal.aborted) throw abortReason()
-    throw new AgyLoginError('Could not start agy. Check the configured executable and working directory.', 'AGY_UNAVAILABLE')
+    throw new AgyLoginError('Could not start agy. Check that agy is on the DSH Host PATH and the working directory exists.', 'AGY_UNAVAILABLE')
   }
 
   let foundUrl

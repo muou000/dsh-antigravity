@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
         login: 'Sign in with Google', starting: 'Opening Google sign-in…',
         paste: 'Paste the authorization code or callback URL from Google.', open: 'If the browser did not open, open Google sign-in',
         submit: 'Finish sign-in', submitting: 'Finishing sign-in…', cancel: 'Cancel', signedIn: 'Signed in to Antigravity.',
-        beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check its installation, executable path, and working directory.',
+        beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check that agy is on the DSH Host PATH and the working directory exists.',
         agyFailed: 'The agy sign-in process stopped. Check agy on the Host, then start a new sign-in.',
         timedOut: 'agy did not return a sign-in link in time. Check agy on the Host and try again.',
         authRejected: 'Authorization did not complete. Start a new sign-in and use its new code or callback URL.',
@@ -52,7 +52,7 @@ window.__ModuleLoader__.load({
         saveFailed: 'Could not save the change. Refresh and try again.', saving: 'Saving…',
         configTitle: 'Antigravity runtime', configDescription: 'Controls agy startup and ACP requests on the Host.',
         tab: 'Antigravity', pageTitle: 'Antigravity settings', configLoading: 'Loading runtime settings…',
-        executable: 'Executable', cwd: 'Working directory', model: 'Default model (fallback)', authMethod: 'ACP authentication method ID (optional)',
+        cwd: 'Working directory', model: 'Default model (fallback)', authMethod: 'ACP authentication method ID (optional)',
         modelHelp: 'Used only when a request has no model. Enter a model ID supported by agy.',
         authMethodHelp: "Leave blank for agy's default. Set only a method advertised by agy; Google sign-in is separate.",
         requestTimeoutMs: 'Request timeout (ms)', shutdownGraceMs: 'Shutdown grace period (ms)',
@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
         login: '使用 Google 登录', starting: '正在打开 Google 登录页面…',
         paste: '粘贴 Google 返回的授权码或完整回调地址。', open: '浏览器未自动打开？打开 Google 登录页面',
         submit: '完成登录', submitting: '正在完成登录…', cancel: '取消', signedIn: '已登录 Antigravity。',
-        beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请检查其安装、可执行文件路径和工作目录。',
+        beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请确认 DSH Host 能通过 PATH 找到 agy，且工作目录存在。',
         agyFailed: 'agy 登录进程已停止。请检查 Host 上的 agy，然后重新登录。',
         timedOut: '等待 agy 返回登录链接超时。请检查 Host 上的 agy，然后重试。',
         authRejected: '授权未完成。请重新登录，并使用新返回的授权码或回调地址。',
@@ -87,7 +87,7 @@ window.__ModuleLoader__.load({
         saveFailed: '未能保存更改，请刷新后重试。', saving: '正在保存…',
         configTitle: 'Antigravity 运行配置', configDescription: '用于控制 Host 上 agy 的启动和 ACP 请求。',
         tab: 'Antigravity', pageTitle: 'Antigravity 设置', configLoading: '正在加载运行配置…',
-        executable: '可执行文件', cwd: '工作目录', model: '默认模型（备用）', authMethod: 'ACP 认证方法 ID（可选）',
+        cwd: '工作目录', model: '默认模型（备用）', authMethod: 'ACP 认证方法 ID（可选）',
         modelHelp: '仅在请求未指定模型时使用。请填写 agy 支持的模型 ID。',
         authMethodHelp: '留空则使用 agy 默认方式。仅填写 agy 公布的方法；Google 登录使用单独的登录按钮。',
         requestTimeoutMs: '请求超时（毫秒）', shutdownGraceMs: '退出宽限期（毫秒）',
@@ -295,7 +295,6 @@ window.__ModuleLoader__.load({
     function configDraft(snapshot) {
       const profile = profileAt(snapshot.view, snapshot.provider.settingsPath)
       return {
-        executable: typeof profile.executable === 'string' && profile.executable.length > 0 ? profile.executable : 'agy',
         cwd: typeof profile.cwd === 'string' ? profile.cwd : '',
         model: typeof profile.model === 'string' && profile.model.length > 0 ? profile.model : 'gemini-4-neon-high',
         authMethod: typeof profile.authMethod === 'string' ? profile.authMethod : '',
@@ -358,12 +357,12 @@ window.__ModuleLoader__.load({
         if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 2147483647) { setStatus('configInvalidTimeout'); return }
         if (!Number.isInteger(grace) || grace < 100 || grace > 2147483647) { setStatus('configInvalidGrace'); return }
         const values = {
-          executable: draft.executable.trim() || 'agy', cwd: draft.cwd.trim(), model,
+          cwd: draft.cwd.trim(), model,
           authMethod: draft.authMethod.trim(), requestTimeoutMs: timeout, shutdownGraceMs: grace,
         }
         const { provider } = snapshot
         const original = profileAt(snapshot.view, provider.settingsPath)
-        const defaults = { executable: 'agy', cwd: '', model: 'gemini-4-neon-high', authMethod: '', requestTimeoutMs: 180000, shutdownGraceMs: 5000 }
+        const defaults = { cwd: '', model: 'gemini-4-neon-high', authMethod: '', requestTimeoutMs: 180000, shutdownGraceMs: 5000 }
         const numeric = new Set(['requestTimeoutMs', 'shutdownGraceMs'])
         const comparable = (name, value) => numeric.has(name) ? Number(value ?? defaults[name]) : value ?? defaults[name]
         const changed = Object.fromEntries(Object.entries(values).filter(([name, value]) =>
@@ -405,7 +404,7 @@ window.__ModuleLoader__.load({
       return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
         h('legend', null, t('configTitle')),
         h('p', { style: note }, t('configDescription')),
-        field('executable'), field('cwd'), field('model'), field('authMethod'),
+        field('cwd'), field('model'), field('authMethod'),
         field('requestTimeoutMs', 'number', { min: 1000, max: 2147483647, step: 1 }),
         field('shutdownGraceMs', 'number', { min: 100, max: 2147483647, step: 1 }),
         status ? message(t(status), status !== 'configSaved') : null,
