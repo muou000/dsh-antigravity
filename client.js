@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useRef, useState } = require('react')
     const { z } = require('zod')
     const packageName = '@muou000/dsh-antigravity'
-    const slot = 'settings.models.provider-card'
+    const slot = 'settings.plugins.tab'
     const locale = 'antigravity.settings'
     const codec = (name, schema) => ({
       mode: 'strict', typeSymbol: `${packageName}#${name}`, create: () => schema,
@@ -51,12 +51,13 @@ window.__ModuleLoader__.load({
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
         saveFailed: 'Could not save the change. Refresh and try again.', saving: 'Saving…',
         configTitle: 'Antigravity runtime', configDescription: 'Controls agy startup and ACP requests on the Host.',
+        tab: 'Antigravity', pageTitle: 'Antigravity settings', configLoading: 'Loading runtime settings…',
         executable: 'Executable', cwd: 'Working directory', model: 'Default model (fallback)', authMethod: 'ACP authentication method ID (optional)',
         modelHelp: 'Used only when a request has no model. Enter a model ID supported by agy.',
         authMethodHelp: "Leave blank for agy's default. Set only a method advertised by agy; Google sign-in is separate.",
         requestTimeoutMs: 'Request timeout (ms)', shutdownGraceMs: 'Shutdown grace period (ms)',
         saveConfig: 'Save runtime settings', configSaving: 'Saving runtime settings…', configSaved: 'Runtime settings saved.',
-        configLoadFailed: 'Could not read runtime settings. Check the connection, then reopen this settings view.',
+        configLoadFailed: 'Could not read runtime settings. Check the connection and try again.', configRetry: 'Retry',
         configSaveFailed: 'Could not save runtime settings. Check the connection and try again; your draft is preserved.',
         configConflict: 'A runtime setting changed elsewhere. Save again to overwrite it with your draft.',
         configReadOnly: 'Runtime settings are read-only in this profile.',
@@ -85,12 +86,13 @@ window.__ModuleLoader__.load({
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
         saveFailed: '未能保存更改，请刷新后重试。', saving: '正在保存…',
         configTitle: 'Antigravity 运行配置', configDescription: '用于控制 Host 上 agy 的启动和 ACP 请求。',
+        tab: 'Antigravity', pageTitle: 'Antigravity 设置', configLoading: '正在加载运行配置…',
         executable: '可执行文件', cwd: '工作目录', model: '默认模型（备用）', authMethod: 'ACP 认证方法 ID（可选）',
         modelHelp: '仅在请求未指定模型时使用。请填写 agy 支持的模型 ID。',
         authMethodHelp: '留空则使用 agy 默认方式。仅填写 agy 公布的方法；Google 登录使用单独的登录按钮。',
         requestTimeoutMs: '请求超时（毫秒）', shutdownGraceMs: '退出宽限期（毫秒）',
         saveConfig: '保存运行配置', configSaving: '正在保存运行配置…', configSaved: '运行配置已保存。',
-        configLoadFailed: '无法读取运行配置，请检查连接后重新打开此设置视图。',
+        configLoadFailed: '无法读取运行配置，请检查连接后重试。', configRetry: '重试',
         configSaveFailed: '无法保存运行配置，请检查连接后重试；草稿已保留。',
         configConflict: '运行设置已被其他操作修改。再次保存将用当前草稿覆盖。',
         configReadOnly: '当前配置中的运行设置为只读。',
@@ -115,17 +117,24 @@ window.__ModuleLoader__.load({
     function bindOperations(ctx) {
       const api = ctx.remote.antigravity
       const settings = ctx.remote.settings
+      const llm = ctx.remote.llm
       async function readSettings(provider) {
+        if (!provider) {
+          const directory = unwrap(await llm.listConfigurableProviders())
+          provider = directory.find(item => item.provider === 'antigravity')
+          if (!provider) throw new Error('settings/missing-provider')
+        }
         const { namespaces, writable } = unwrap(await settings.describe())
         const view = namespaces.find(item => item.ns === provider.settingsNs)
         if (!view) throw new Error('settings/missing-namespace')
-        return { view, writable }
+        return { provider, view, writable }
       }
       function disabledIds(provider, view) {
         const profile = provider.settingsPath.reduce((value, key) => value?.[key], view.value)
         return profile?.disabledModels ?? []
       }
-      async function setEnabled(provider, snapshot, id, enabled) {
+      async function setEnabled(snapshot, id, enabled) {
+        const { provider } = snapshot
         // Reapply only this switch if someone else wrote the namespace first.
         for (let attempt = 0; ; attempt++) {
           if (!snapshot.writable) throw new Error('settings/read-only')
@@ -135,7 +144,7 @@ window.__ModuleLoader__.load({
           else disabled.add(id)
           const op = { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
           const result = await settings.mutate(provider.settingsNs, [op], snapshot.view.revision)
-          if (result.ok) return { writable: true, view: result.value }
+          if (result.ok) return { provider, writable: true, view: result.value }
           if (result.error.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error.code)
           snapshot = await readSettings(provider)
         }
@@ -283,23 +292,21 @@ window.__ModuleLoader__.load({
         error ? message(t(error), true) : null)
     }
 
-    function ConfigEditor({ ops, provider, t }) {
+    function ConfigEditor({ ops, t }) {
       const [snapshot, setSnapshot] = useState(null)
       const [draft, setDraft] = useState(null)
       const [loading, setLoading] = useState(true)
       const [saving, setSaving] = useState(false)
       const [status, setStatus] = useState(null)
-      const pathKey = JSON.stringify(provider.settingsPath)
+      const [loadAttempt, setLoadAttempt] = useState(0)
       useEffect(() => {
         let live = true
-        let request = 0
         async function refresh() {
-          const currentRequest = ++request
           setLoading(true)
           try {
-            const current = await ops.readSettings(provider)
-            if (!live || currentRequest !== request) return
-            const profile = profileAt(current.view, provider.settingsPath)
+            const current = await ops.readSettings()
+            if (!live) return
+            const profile = profileAt(current.view, current.provider.settingsPath)
             setSnapshot(current)
             setDraft({
               executable: typeof profile.executable === 'string' && profile.executable.length > 0 ? profile.executable : 'agy',
@@ -311,18 +318,19 @@ window.__ModuleLoader__.load({
             })
             setStatus(null)
           } catch {
-            if (live && currentRequest === request) setStatus('configLoadFailed')
+            // With no draft, the settled view offers a retry.
           } finally {
-            if (live && currentRequest === request) setLoading(false)
+            if (live) setLoading(false)
           }
         }
         void refresh()
         return () => { live = false }
-      }, [ops, provider.settingsNs, pathKey])
+      }, [ops, loadAttempt])
       if (!draft) {
         return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
           h('legend', null, t('configTitle')),
-          loading ? message(t('loading')) : message(t('configLoadFailed'), true))
+          loading ? message(t('configLoading')) : message(t('configLoadFailed'), true),
+          !loading && h('div', { style: actions }, button(t('configRetry'), { onClick: () => setLoadAttempt(n => n + 1) })))
       }
       const disabled = loading || saving || !snapshot?.writable
       const fieldHelp = { model: 'modelHelp', authMethod: 'authMethodHelp' }
@@ -349,13 +357,14 @@ window.__ModuleLoader__.load({
           executable: draft.executable.trim() || 'agy', cwd: draft.cwd.trim(), model,
           authMethod: draft.authMethod.trim(), requestTimeoutMs: timeout, shutdownGraceMs: grace,
         }
+        const { provider } = snapshot
         const original = profileAt(snapshot.view, provider.settingsPath)
         const defaults = { executable: 'agy', cwd: '', model: 'gemini-4-neon-high', authMethod: '', requestTimeoutMs: 180000, shutdownGraceMs: 5000 }
         const numeric = new Set(['requestTimeoutMs', 'shutdownGraceMs'])
         const comparable = (name, value) => numeric.has(name) ? Number(value ?? defaults[name]) : value ?? defaults[name]
         const changed = Object.fromEntries(Object.entries(values).filter(([name, value]) =>
           comparable(name, value) !== comparable(name, original[name])))
-        const operations = Object.entries(changed).map(([name, value]) => ({ op: 'set', path: [name], value }))
+        const operations = Object.entries(changed).map(([name, value]) => ({ op: 'set', path: [...provider.settingsPath, name], value }))
         if (operations.length === 0) { setStatus('configSaved'); return }
         setSaving(true)
         setStatus(null)
@@ -365,14 +374,14 @@ window.__ModuleLoader__.load({
             if (!current.writable) throw new Error('settings/read-only')
             const result = await ops.mutate(provider.settingsNs, operations, current.view.revision)
             if (result.ok) {
-              setSnapshot({ writable: true, view: result.value })
+              setSnapshot({ provider, writable: true, view: result.value })
               setStatus('configSaved')
               return
             }
             if (result.error?.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error?.code ?? 'settings/write-failed')
             current = await ops.readSettings(provider)
             setSnapshot(current)
-            const latest = profileAt(current.view, provider.settingsPath)
+            const latest = profileAt(current.view, current.provider.settingsPath)
             const overlaps = Object.keys(changed).some(name => {
               const actual = comparable(name, latest[name])
               return actual !== comparable(name, original[name]) && actual !== comparable(name, changed[name])
@@ -401,7 +410,7 @@ window.__ModuleLoader__.load({
       return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
     }
 
-    function Models({ ops, provider, t, refreshKey }) {
+    function Models({ ops, t, refreshKey }) {
       const [catalog, setCatalog] = useState([])
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(true)
@@ -412,15 +421,13 @@ window.__ModuleLoader__.load({
       const [refreshCount, setRefreshCount] = useState(0)
       const saveLock = useRef(false)
       const lastManualRefresh = useRef(0)
-      // The address keys this component. The host recreates provider objects
-      // on every refresh, even while the address remains the same.
       useEffect(() => {
         let live = true
         let read = 0
         async function refreshSettings() {
           const request = ++read
           try {
-            const current = await ops.readSettings(provider)
+            const current = await ops.readSettings()
             if (live && read === request) {
               setSnapshot(previous => !previous || current.view.revision >= previous.view.revision ? current : previous)
               setSettingsError(false)
@@ -448,12 +455,12 @@ window.__ModuleLoader__.load({
         setSaving(true)
         setSaveError(false)
         try {
-          const next = await ops.setEnabled(provider, snapshot, id, enabled)
+          const next = await ops.setEnabled(snapshot, id, enabled)
           setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
         } catch { setSaveError(true) }
         finally { saveLock.current = false; setSaving(false) }
       }
-      const disabled = new Set(snapshot ? ops.disabledIds(provider, snapshot.view) : [])
+      const disabled = new Set(snapshot ? ops.disabledIds(snapshot.provider, snapshot.view) : [])
       const switchesKnown = Boolean(snapshot && !settingsError)
       const rows = new Map(catalog.map(model => [model.id, model.name]))
       for (const id of disabled) if (!rows.has(id)) rows.set(id, id)
@@ -473,28 +480,29 @@ window.__ModuleLoader__.load({
         h('div', { style: actions }, button(t('refresh'), { disabled: saving || loading, onClick: () => { setSaveError(false); setRefreshCount(n => n + 1) } })))
     }
 
-    function Card({ provider, ops, t }) {
+    function SettingsPage({ ops, t }) {
       const [refreshKey, setRefreshKey] = useState(0)
-      if (!ops || !provider || provider.provider !== 'antigravity') return null
-      return h('div', { style: stack },
-        h(ConfigEditor, { ops, provider, t }),
+      return h('section', { style: stack },
+        h('h3', { style: { margin: 0 } }, t('pageTitle')),
         h(Login, { ops, t, onSuccess: () => setRefreshKey(n => n + 1) }),
-        h(Models, { key: JSON.stringify([provider.settingsNs, ...provider.settingsPath]), provider, ops, t, refreshKey }))
+        h(Models, { ops, t, refreshKey }),
+        h(ConfigEditor, { ops, t }))
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.settings'],
+      inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'],
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries), 'Antigravity settings translations')
-        const disposeRemote = await ctx.remote.$mount(contribution)
-        try {
-          const t = ctx.locale.bind(locale)
-          const ops = bindOperations(ctx)
-          ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, key: 'llm-antigravity', inject: () => ({ ops, t }) }, Card))
-          return async () => { await disposeRemote() }
-        } catch (error) {
-          await disposeRemote()
-          throw error
-        }
+        // Both the mount and the child fiber are owned by this plugin. Requiring
+        // the namespace on the parent would prevent the mount from ever running.
+        await ctx.remote.$mount(contribution)
+        await ctx.inject(['remote.antigravity'], namespaceCtx => {
+          const t = namespaceCtx.locale.bind(locale)
+          const ops = bindOperations(namespaceCtx)
+          namespaceCtx.slots.inject(slot, () => namespaceCtx.slots.register({
+            name: slot, id: 'antigravity', order: 20, label: () => t('tab'), locale,
+            inject: () => ({ ops }),
+          }, SettingsPage))
+        }).await()
       },
     }
   },

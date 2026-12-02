@@ -47,8 +47,8 @@ export const Config = z.object({
     executable: 'agy command or full executable path available to the DSH Host.',
     cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
     model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
-    disabledModels: 'Model IDs disabled in Settings → Models → Antigravity.',
-    authMethod: 'Optional ACP authenticate method ID advertised by the server. To sign in, open Settings → Models → Antigravity.',
+    disabledModels: 'Model IDs disabled in Settings → Built-in plugins → Antigravity.',
+    authMethod: 'Optional ACP authenticate method ID advertised by the server. To sign in, open Settings → Built-in plugins → Antigravity.',
     requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
     shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
   },
@@ -56,8 +56,8 @@ export const Config = z.object({
     executable: 'DSH Host 可执行的 agy 命令或程序完整路径。',
     cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
     model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
-    disabledModels: '在「设置 → 模型 → Antigravity」中停用的模型 ID。',
-    authMethod: '可选的 ACP authenticate 方法 ID，必须由服务端公布。请在「设置 → 模型 → Antigravity」中登录。',
+    disabledModels: '在「设置 → 内置插件 → Antigravity」中停用的模型 ID。',
+    authMethod: '可选的 ACP authenticate 方法 ID，必须由服务端公布。请在「设置 → 内置插件 → Antigravity」中登录。',
     requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
     shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
   },
@@ -803,7 +803,7 @@ class AntigravityAdapter extends LlmAdapter {
             .join(', ')
           const suffix = advertised.length > 0 ? ` Available methods: ${advertised}.` : ''
           throw new LlmError(
-            `Antigravity requires authentication. Sign in under Settings → Models → Antigravity, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
+            `Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
             'AUTH',
           )
         }
