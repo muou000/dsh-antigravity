@@ -489,6 +489,28 @@ async function turn(adapter, options = {}) {
   return chunks
 }
 
+function assertNativeCalls(chunks, expected) {
+  const starts = chunks.filter(chunk => chunk.type === 'block-start')
+  assert.equal(new Set(starts.map(chunk => chunk.index)).size, starts.length)
+  const toolStarts = starts.filter(chunk => chunk.blockType === 'tool-call')
+  const ends = chunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+  assert.deepEqual(toolStarts.map(chunk => chunk.index), ends.map(chunk => chunk.index))
+  assert.equal(ends.length, expected.length)
+  const blocks = ends.map(chunk => chunk.block)
+  assert.deepEqual(blocks.map(block => ({ name: block.name, arguments: JSON.parse(block.arguments) })), expected)
+  assert.equal(new Set(blocks.map(block => block.id)).size, blocks.length)
+  for (const { index, block } of ends) {
+    assert.ok(typeof block.id === 'string' && block.id.length)
+    const deltas = chunks.filter(chunk => chunk.type === 'tool-call-delta' && chunk.index === index)
+    assert.equal(deltas[0].id, block.id)
+    assert.equal(deltas[0].name, block.name)
+    assert.equal(deltas.map(delta => delta.argumentsDelta).join(''), block.arguments)
+  }
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'finish'), [{ type: 'finish', reason: { kind: 'tool-calls' } }])
+  assert.equal(chunks.at(-1).type, 'finish')
+  return blocks
+}
+
 test('opens no MCP server for catalog discovery or a turn without tools', async t => {
   const servers = []
   const adapter = registerFixture(t, { onSessionNew({ mcpServers }) { servers.push(mcpServers) } })
@@ -542,20 +564,12 @@ test('a qualified MCP tool gets one native DSH call, and its result or error rea
   })
 
   const first = await turn(adapter, { tools: [marker] })
-  assert.deepEqual(catalogs[0], [{ name: marker.name, description: marker.description, inputSchema: marker.parameters }])
+  assert.deepEqual(catalogs[0].map(tool => tool.name).sort(), ['dsh_batch', marker.name].sort())
+  assert.deepEqual(catalogs[0].find(tool => tool.name === marker.name), {
+    name: marker.name, description: marker.description, inputSchema: marker.parameters,
+  })
   assert.deepEqual(cancelled, ['discovery-session'])
-  const blocks = first.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
-  assert.equal(blocks.length, 1)
-  const { block, index } = blocks[0]
-  assert.ok(typeof block.id === 'string' && block.id.length)
-  assert.equal(block.name, marker.name)
-  assert.deepEqual(JSON.parse(block.arguments), { position: 7 })
-  assert.ok(first.some(chunk => chunk.type === 'block-start' && chunk.index === index && chunk.blockType === 'tool-call'))
-  const deltas = first.filter(chunk => chunk.type === 'tool-call-delta' && chunk.index === index)
-  assert.equal(deltas[0].id, block.id)
-  assert.equal(deltas[0].name, block.name)
-  assert.equal(deltas.map(delta => delta.argumentsDelta).join(''), block.arguments)
-  assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+  const [block] = assertNativeCalls(first, [{ name: marker.name, arguments: { position: 7 } }])
   await pendingCall
 
   for (const [isError, text] of [[false, 'Synthetic marker 7.'], [true, 'Marker lookup failed.'], [false, '']]) {
@@ -567,6 +581,47 @@ test('a qualified MCP tool gets one native DSH call, and its result or error rea
     assert.equal(history.split(block.id).length - 1, 2)
     assert.ok(history.includes(`isError=${isError}`) && history.includes(text))
     assert.deepEqual(next.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  }
+})
+
+test('one MCP batch hands ordered native calls to DSH and replays their distinct results', async t => {
+  const tools = [marker, { ...marker, name: 'dsh_batch' }]
+  const calls = [marker.name, 'dsh_batch', marker.name].map((name, i) => ({ name, arguments: { position: i + 1 } }))
+  let endpoint, batchName
+  const prompts = []
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if (!(endpoint = mcpServers[0])) return
+      const catalog = await discoverTools(endpoint)
+      batchName = catalog.find(entry => !tools.some(tool => tool.name === entry.name))?.name
+      assert.ok(batchName)
+    },
+    async onPrompt({ sessionId, prompt }, peer) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      if (prompts.length > 1) return
+      assert.ok(prompts[0].includes(batchName))
+      assert.match(prompts[0], /independent/i)
+      const permission = await peer.request('session/request_permission', { sessionId,
+        toolCall: { name: `mcp_${endpoint.name}_${batchName}` },
+        options: [{ kind: 'allow_once', optionId: 'once', name: 'Allow once' }],
+      })
+      assert.deepEqual(permission.outcome, { outcome: 'selected', optionId: 'once' })
+      for (const sessionUpdate of ['agent_message_chunk', 'agent_thought_chunk']) {
+        peer.notify('session/update', { sessionId, update: { sessionUpdate, content: { type: 'text', text: 'prefix' } } })
+      }
+      await mcpPost(endpoint, 'tools/call', { name: batchName, arguments: { calls } }).catch(() => {})
+    },
+  })
+  const chunks = await turn(adapter, { tools })
+  const blocks = assertNativeCalls(chunks, calls)
+  const results = blocks.map((block, i) => ({ role: 'tool', toolCallId: block.id, isError: i === 1,
+    content: [{ type: 'text', text: `result for position ${i + 1}` }],
+  }))
+  const next = await turn(adapter, { tools, messages: [question, { role: 'assistant', content: blocks }, ...results] })
+  assert.deepEqual(next.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  for (const result of results) {
+    assert.ok(prompts[1].includes(`<tool callId="${result.toolCallId}" isError=${result.isError}>\n${result.content[0].text}\n</tool>`))
+    assert.equal(prompts[1].split(result.toolCallId).length - 1, 2)
   }
 })
 
@@ -606,8 +661,9 @@ test('aborting a tool-enabled prompt releases the endpoint and emits an aborted 
   await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
 })
 
-test('user cancellation takes precedence while streaming a native call', async t => {
+for (const batch of [false, true]) test(`user cancellation takes precedence while streaming ${batch ? 'a batch' : 'a native call'}`, async t => {
   const controller = new AbortController()
+  const calls = [1, 2].map(position => ({ name: marker.name, arguments: { position } }))
   let endpoint
   const adapter = registerFixture(t, {
     async onSessionNew({ mcpServers }) {
@@ -615,15 +671,18 @@ test('user cancellation takes precedence while streaming a native call', async t
       if (endpoint) await discoverTools(endpoint)
     },
     onPrompt() {
-      return mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 1 } }).catch(() => {})
+      const call = batch ? { name: 'dsh_batch', arguments: { calls } } : calls[0]
+      return mcpPost(endpoint, 'tools/call', call).catch(() => {})
     },
   })
-  let finish
+  const chunks = []
   for await (const chunk of adapter.stream({ model: 'gemini-4-neon', messages: [question], tools: [marker], signal: controller.signal })) {
+    chunks.push(chunk)
     if (chunk.type === 'tool-call-delta') controller.abort()
-    if (chunk.type === 'finish') finish = chunk.reason
   }
-  assert.equal(finish?.kind, 'aborted')
+  assert.ok(controller.signal.aborted)
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'finish').map(chunk => chunk.reason.kind), ['aborted'])
+  if (batch) assert.equal(chunks.filter(chunk => chunk.type === 'tool-call-delta').length, 1)
 })
 
 test('rejects an ignored MCP endpoint before prompting and closes it', async t => {

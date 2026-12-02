@@ -29,10 +29,38 @@ async function readMessage(req, res) {
   catch { reply(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
 }
 
-/** Advertise this DSH request's schemas to ACP and hand its first call back to the provider. */
-export async function openToolBridge(tools, onCall) {
+const MIN_BATCH_CALLS = 2
+const MAX_BATCH_CALLS = 8
+
+function batchDeclaration(name, toolNames) {
+  return {
+    name,
+    description: 'Submit independent DSH calls together. Use each listed tool’s unqualified name and its own arguments schema. Wait for results before submitting dependent calls.',
+    inputSchema: {
+      type: 'object', required: ['calls'], additionalProperties: false,
+      properties: {
+        calls: {
+          type: 'array', minItems: MIN_BATCH_CALLS, maxItems: MAX_BATCH_CALLS,
+          items: {
+            type: 'object', required: ['name', 'arguments'], additionalProperties: false,
+            properties: { name: { type: 'string', enum: [...toolNames] }, arguments: { type: 'object' } },
+          },
+        },
+      },
+    },
+  }
+}
+
+/** Hand one MCP invocation's native DSH calls back to the provider as a batch. */
+export async function openToolBridge(tools, onCalls) {
   const declarations = tools.map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters }))
   const names = new Set(declarations.map(tool => tool.name))
+  let batchName
+  if (names.size) {
+    batchName = 'dsh_batch'
+    for (let suffix = 2; names.has(batchName); suffix++) batchName = `dsh_batch_${suffix}`
+    declarations.push(batchDeclaration(batchName, names))
+  }
   const serverName = `dsh${randomBytes(4).toString('hex')}`
   const authorization = `Bearer ${randomBytes(32).toString('base64url')}`
   let armed = false
@@ -75,13 +103,26 @@ export async function openToolBridge(tools, onCall) {
         return result({ tools: declarations })
       case 'tools/call': {
         if (!armed || accepted || closing) return rpcError(res, id, -32000, 'Tool handoff unavailable')
-        if (!isObject(params) || !names.has(params.name)) return rpcError(res, id, -32602, 'Unknown tool')
+        if (!isObject(params) || typeof params.name !== 'string') return rpcError(res, id, -32602, 'Unknown tool')
         const args = params.arguments === undefined ? {} : params.arguments
         if (!isObject(args)) return rpcError(res, id, -32602, 'Expected an arguments object')
-        const call = { name: params.name, arguments: JSON.stringify(args) }
+        let calls
+        if (params.name === batchName) {
+          calls = args.calls
+          if (Object.keys(args).length !== 1 || !Array.isArray(calls) || calls.length < MIN_BATCH_CALLS || calls.length > MAX_BATCH_CALLS) {
+            return rpcError(res, id, -32602, `Expected calls with ${MIN_BATCH_CALLS} to ${MAX_BATCH_CALLS} items`)
+          }
+          if (calls.some(call => !isObject(call) || Object.keys(call).length !== 2 || !names.has(call.name) || !isObject(call.arguments))) {
+            return rpcError(res, id, -32602, 'Each call requires a listed DSH tool name and an arguments object')
+          }
+        } else {
+          if (!names.has(params.name)) return rpcError(res, id, -32602, 'Unknown tool')
+          calls = [{ name: params.name, arguments: args }]
+        }
+        const handoff = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
         accepted = true
-        await onCall(call)
-        // DSH will run the tool and supply the result on the next model step.
+        await onCalls(handoff)
+        // DSH runs the native calls and supplies their results on the next model step.
         // Leave this request pending until the provider closes the transport.
         return
       }
@@ -109,6 +150,7 @@ export async function openToolBridge(tools, onCall) {
   url = new URL(`http://127.0.0.1:${listener.address().port}/mcp`)
   return {
     server: { type: 'http', name: serverName, url: url.href, headers: [{ name: 'Authorization', value: authorization }] },
+    batchName,
     get listed() { return listed },
     arm() { armed = true },
     close() {

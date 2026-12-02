@@ -14,13 +14,13 @@ function post(bridge, message, extraHeaders = {}) {
 }
 const rpc = (method, params, id = 1) => ({ jsonrpc: '2.0', id, method, params })
 
-async function fixture(t, onCall = () => assert.fail('unexpected tool handoff')) {
-  const bridge = await openToolBridge([tool], onCall)
+async function fixture(t, onCalls = () => assert.fail('unexpected tool handoff'), tools = [tool]) {
+  const bridge = await openToolBridge(tools, onCalls)
   t.after(() => bridge.close())
   return bridge
 }
 
-test('advertises only the supplied declarations and negotiates MCP over loopback', async t => {
+test('advertises the supplied tool and a bounded batch wrapper over loopback', async t => {
   const bridge = await fixture(t)
   const url = new URL(bridge.server.url)
   assert.equal(url.hostname, '127.0.0.1')
@@ -34,7 +34,15 @@ test('advertises only the supplied declarations and negotiates MCP over loopback
   assert.equal(result.serverInfo.name, bridge.server.name)
   assert.equal((await post(bridge, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202)
   const list = await (await post(bridge, rpc('tools/list', {}))).json()
-  assert.deepEqual(list.result.tools, [{ name: tool.name, description: tool.description, inputSchema: tool.parameters }])
+  assert.equal(bridge.batchName, 'dsh_batch')
+  assert.deepEqual(list.result.tools.map(item => item.name).sort(), [bridge.batchName, tool.name].sort())
+  assert.deepEqual(list.result.tools.find(item => item.name === tool.name), {
+    name: tool.name, description: tool.description, inputSchema: tool.parameters,
+  })
+  const schema = list.result.tools.find(item => item.name === bridge.batchName).inputSchema
+  assert.equal(schema.properties.calls.type, 'array')
+  assert.equal(schema.properties.calls.minItems, 2)
+  assert.equal(schema.properties.calls.maxItems, 8)
   assert.equal(bridge.listed, true)
   assert.deepEqual(await (await post(bridge, rpc('ping', {}, 'ping'))).json(), { id: 'ping', jsonrpc: '2.0', result: {} })
   assert.equal((await fetch(bridge.server.url, { headers: auth(bridge) })).status, 405)
@@ -74,10 +82,41 @@ test('only the first armed, allowlisted call with object arguments reaches DSH',
   await observed
   const repeated = await Promise.all([post(bridge, valid), post(bridge, valid)])
   for (const response of repeated) assert.ok((await response.json()).error)
-  assert.deepEqual(received, [{ name: 'lookup', arguments: JSON.stringify(valid.params.arguments) }])
+  assert.deepEqual(received, [[{ name: 'lookup', arguments: JSON.stringify(valid.params.arguments) }]])
   await bridge.close()
   await pending
   await bridge.close()
+})
+
+test('rejects invalid batches atomically, then accepts eight calls including repeats and a real dsh_batch', { timeout: 8000 }, async t => {
+  const handoffs = []
+  const observed = Promise.withResolvers()
+  const collidingTool = { ...tool, name: 'dsh_batch' }
+  const bridge = await fixture(t, calls => { handoffs.push(calls); observed.resolve() }, [tool, collidingTool])
+  assert.notEqual(bridge.batchName, collidingTool.name)
+  const { result } = await (await post(bridge, rpc('tools/list', {}))).json()
+  assert.deepEqual(result.tools.map(t => t.name).sort(), [tool.name, collidingTool.name, bridge.batchName].sort())
+  bridge.arm()
+  const batch = calls => rpc('tools/call', { name: bridge.batchName, arguments: { calls } })
+  const a = { name: tool.name, arguments: { key: 'first' } }
+  for (const malformed of [undefined, 'invalid', [], [a], Array(9).fill(a),
+    [a, null], [a, { name: tool.name, arguments: [] }], [a, { name: 'unlisted', arguments: {} }],
+    [a, { name: bridge.batchName, arguments: { calls: [a, a] } }],
+  ]) {
+    const response = await (await post(bridge, batch(malformed))).json()
+    assert.ok(response.error, `expected rejection for ${JSON.stringify(malformed)}`)
+  }
+  assert.deepEqual(handoffs, [])
+
+  const calls = Array.from({ length: 8 }, (_, index) => ({
+    name: index === 0 ? collidingTool.name : tool.name, arguments: { key: `item ${index}` },
+  }))
+  const pending = assert.rejects(post(bridge, batch(calls)))
+  await observed.promise
+  assert.deepEqual(handoffs, [calls.map(({ name, arguments: args }) => ({ name, arguments: JSON.stringify(args) }))])
+  assert.ok((await (await post(bridge, batch(calls))).json()).error)
+  await bridge.close()
+  await pending
 })
 
 test('rejects oversized requests while subsequent discovery still works', async t => {

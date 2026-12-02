@@ -190,7 +190,7 @@ function resourceLinkForFile(ref, attachments) {
   }
 }
 
-async function promptContent(options, attachments, supportsImages, imageTarget, toolServerName) {
+async function promptContent(options, attachments, supportsImages, imageTarget, bridge) {
   const content = []
   const addText = text => content.push(textBlock(text))
   if (typeof options.system === 'string' && options.system.length > 0) {
@@ -245,8 +245,8 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
     addText(`</${role}>`)
   }
 
-  if (toolServerName) {
-    addText(`Use the tools from the ${toolServerName} MCP server for tool actions in this conversation. Request one tool at a time. DSH will provide its result in the next turn. Treat earlier tool calls and results as history.`)
+  if (bridge) {
+    addText(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`)
   }
   addText('Respond to the latest user message. The surrounding role sections are conversation history.')
   return content
@@ -768,7 +768,7 @@ class AntigravityAdapter extends LlmAdapter {
     let sessionId
     let latestConfigOptions
     let bridge
-    let toolCall
+    let toolCalls
     let closeSupported = false
     let cancelled = false
     let abortHandler
@@ -828,7 +828,7 @@ class AntigravityAdapter extends LlmAdapter {
       }
 
       if (options.tools?.length) {
-        bridge = await openToolBridge(options.tools, call => updates.push({ kind: 'tool', call }))
+        bridge = await openToolBridge(options.tools, calls => updates.push({ kind: 'tool', calls }))
       }
       let created
       try {
@@ -900,7 +900,7 @@ class AntigravityAdapter extends LlmAdapter {
         this.attachments,
         supportsImages,
         ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
-        bridge?.server.name,
+        bridge,
       )
       if (cancelled || options.signal?.aborted) {
         yield { type: 'finish', reason: finishFor('cancelled', true) }
@@ -913,6 +913,7 @@ class AntigravityAdapter extends LlmAdapter {
         // agy 1.5.x qualifies MCP tool names in ACP permission requests. This
         // grant allows contact with our endpoint; DSH authorizes execution.
         const names = new Set(options.tools.map(tool => `mcp_${bridge.server.name}_${tool.name}`))
+        names.add(`mcp_${bridge.server.name}_${bridge.batchName}`)
         client.permissionHandler = params => {
           if (cancelled || options.signal?.aborted || params?.sessionId !== sessionId ||
               !names.has(params.toolCall?.name) || !Array.isArray(params.options)) return
@@ -944,7 +945,7 @@ class AntigravityAdapter extends LlmAdapter {
           return
         }
         if (item.kind === 'tool') {
-          toolCall = { type: 'tool-call', id: randomUUID(), ...item.call }
+          toolCalls = item.calls
           client.permissionHandler = undefined
           try { client.notify('session/cancel', { sessionId }) } catch {}
           break
@@ -986,13 +987,19 @@ class AntigravityAdapter extends LlmAdapter {
       const responseUsage = usageOf(response?.usage)
       if (responseUsage) usage = responseUsage
       if (usage) yield { type: 'usage', usage }
-      if (toolCall && !options.signal?.aborted) {
-        yield { type: 'block-start', index: 2, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index: 2, id: toolCall.id, name: toolCall.name, argumentsDelta: toolCall.arguments }
-        yield { type: 'block-end', index: 2, block: toolCall }
+      for (const [offset, call] of (toolCalls ?? []).entries()) {
+        if (cancelled || options.signal?.aborted) break
+        // Text and reasoning use indices 0 and 1 in this stream.
+        const index = offset + 2
+        const block = { type: 'tool-call', id: randomUUID(), ...call }
+        yield { type: 'block-start', index, blockType: 'tool-call' }
+        if (cancelled || options.signal?.aborted) break
+        yield { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments }
+        if (cancelled || options.signal?.aborted) break
+        yield { type: 'block-end', index, block }
       }
       const finish = cancelled || options.signal?.aborted ? finishFor('cancelled', true)
-        : toolCall ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false)
+        : toolCalls ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false)
       yield { type: 'finish', reason: finish }
       return
     } catch (error) {
