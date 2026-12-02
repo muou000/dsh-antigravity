@@ -216,6 +216,33 @@ test('loads the model catalog once when the plugin is applied', async () => {
   cleanup()
 })
 
+test('cancelling a catalog waiter settles preparation and streaming while discovery continues', async t => {
+  const subprocess = acpSubprocess()
+  const gate = Promise.withResolvers()
+  subprocess.resolveExecutable = () => gate.promise
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+  const model = 'gemini-4-neon'
+  const controller = new AbortController()
+  const survivor = adapter.prepareCall('antigravity', model)
+  const cancelled = adapter.prepareCall('antigravity', model, controller.signal)
+  const streaming = adapter.stream({ model, signal: controller.signal }).next()
+  controller.abort()
+  try {
+    const checked = Promise.all([
+      assert.rejects(cancelled, error => error === controller.signal.reason),
+      streaming.then(({ value }) => assert.equal(value.reason.kind, 'aborted')),
+    ])
+    await Promise.race([checked, new Promise((_, reject) => setImmediate(() => reject(Error('still waiting for discovery'))))])
+    assert.equal(subprocess.counts.spawn, 0)
+  } finally {
+    gate.resolve('agy')
+  }
+  assert.equal((await survivor).model.id, model)
+  assert.equal(subprocess.counts.spawn, 1)
+})
+
 test('DSH prepares the default alias and dispatches it to the ACP catalog model', async t => {
   const scope = new Context()
   t.after(() => scope.fiber.dispose())

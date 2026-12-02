@@ -671,6 +671,20 @@ function usageOf(usage) {
   return result
 }
 
+// Aborting a waiter must leave the shared discovery running for other calls.
+async function waitForCatalog(catalog, signal) {
+  if (!signal) return catalog
+  signal.throwIfAborted()
+  const { promise, reject } = Promise.withResolvers()
+  const abort = () => reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    return await Promise.race([catalog, promise])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 class AntigravityAdapter extends LlmAdapter {
   constructor(subprocess, attachments, config) {
     super()
@@ -707,13 +721,13 @@ class AntigravityAdapter extends LlmAdapter {
       .map(model => ({ provider, ...model, inputModalities: supportsImages ? ['text', 'image'] : ['text'] }))
   }
 
-  async resolveModel(provider, model) {
-    const route = await this.resolveRoute(provider, model)
+  async resolveModel(provider, model, signal) {
+    const route = await this.resolveRoute(provider, model, signal)
     return route.metadata
   }
 
-  async resolveRoute(provider, model) {
-    const { models, defaultModelId, supportsImages } = await this.catalogPromise
+  async resolveRoute(provider, model, signal) {
+    const { models, defaultModelId, supportsImages } = await waitForCatalog(this.catalogPromise, signal)
     const resolved = resolveCatalogModel(models, model)
     const info = resolved?.model ?? resolveDefaultAlias(
       models,
@@ -743,8 +757,6 @@ class AntigravityAdapter extends LlmAdapter {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
     }
-    const { selectedModel } = await this.resolveRoute(PROVIDER, options.model || config.model)
-
     let client
     let sessionId
     let latestConfigOptions
@@ -754,6 +766,8 @@ class AntigravityAdapter extends LlmAdapter {
     let cancelled = false
     let abortHandler
     try {
+      const { selectedModel } = await this.resolveRoute(PROVIDER, options.model || config.model, options.signal)
+      options.signal?.throwIfAborted()
       const spawned = await spawnAcp(this.subprocess, config, options.signal)
       client = spawned.client
       const updates = new AsyncQueue()
