@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
       get jsonSchema() { return z.toJSONSchema(schema) },
     })
     const parameter = (name, valueCodec) => ({ name, wire: name, source: 'json', codec: valueCodec, strictCodec: valueCodec })
+    const authorizationLimit = 16 * 1024
     const attemptId = parameter('id', codec('attemptId', z.uuidv4()))
     const completed = codec('completed', z.literal(true))
     const method = (name, parameters, result) => ({
@@ -25,7 +26,7 @@ window.__ModuleLoader__.load({
         method('beginLogin', [attemptId], codec('login', z.strictObject({
           id: z.uuidv4(), url: z.url({ protocol: /^https$/ }), expiresAt: z.int().positive(),
         }))),
-        method('submitLogin', [attemptId, parameter('value', codec('authorization', z.string().max(16 * 1024)))], completed),
+        method('submitLogin', [attemptId, parameter('value', codec('authorization', z.string().max(authorizationLimit)))], completed),
         method('cancelLogin', [attemptId], completed),
       ],
     }
@@ -243,7 +244,7 @@ window.__ModuleLoader__.load({
         if (Date.now() >= attempt.expiresAt) { expire(attempt); return }
         const value = secret.current?.value.trim()
         if (secret.current) secret.current.value = ''
-        if (!value) { setError('invalidCode'); return }
+        if (!value || value.length > authorizationLimit) { setError('invalidCode'); return }
         attempt.submitting = true
         setError(null)
         setPhase('submitting')
@@ -256,7 +257,7 @@ window.__ModuleLoader__.load({
         } catch (err) {
           if (active.current !== attempt || attempt.cancelling) return
           if (Date.now() >= attempt.expiresAt) { expire(attempt); return }
-          if (err?.code === 'antigravity/auth-code-invalid' || err?.code === 'antigravity/auth-code-required') {
+          if (err?.code === 'gateway/input-invalid' || err?.code === 'antigravity/auth-code-invalid' || err?.code === 'antigravity/auth-code-required') {
             attempt.submitting = false
             setPhase('paste')
             setError('invalidCode')

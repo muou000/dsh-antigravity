@@ -534,7 +534,9 @@ test('an invalid submission clears the input and lets the user correct it in the
     beginLogin: async value => { id = value ?? webcrypto.randomUUID(); return handle(id) },
     async submitLogin(attempt, value) {
       calls.push([attempt, value])
-      return calls.length === 1 ? fail('antigravity/auth-code-invalid') : ok(true)
+      if (calls.length === 1) return fail('gateway/input-invalid')
+      if (calls.length === 2) return fail('antigravity/auth-code-invalid')
+      return ok(true)
     },
     cancelLogin: async () => ok(true),
   } })
@@ -548,11 +550,18 @@ test('an invalid submission clears the input and lets the user correct it in the
     await pending
     return login.settle()
   }
-  let tree = await submit(await login.settle(), 'not valid')
+  const atLimit = 'x'.repeat(16 * 1024)
+  let tree = await submit(await login.settle(), atLimit + 'x')
+  assert.ok(hasText(tree, text.invalidCode))
+  assert.equal(calls.length, 0, 'oversized input must stay local')
+  tree = await submit(tree, atLimit)
+  assert.ok(hasText(tree, text.invalidCode))
+  assert.equal(one(tree, e => e.type === 'a').props.href, authUrl)
+  tree = await submit(tree, 'not valid')
   assert.ok(hasText(tree, text.invalidCode))
   const callback = 'https://antigravity.google/oauth-callback?code=synthetic&state=test'
   tree = await submit(tree, callback)
-  assert.deepEqual(calls, [[id, 'not valid'], [id, callback]])
+  assert.deepEqual(calls, [[id, atLimit], [id, 'not valid'], [id, callback]])
   assert.ok(hasText(tree, text.signedIn))
 })
 

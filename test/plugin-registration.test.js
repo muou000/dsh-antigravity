@@ -33,12 +33,13 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
   return { ctx, disposed }
 }
 
-function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel } = {}) {
+function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel, onSelect, extraModels = [] } = {}) {
   let spawnCount = 0
   let resolveExecutableCount = 0
   const modelValues = [
     { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
     { value: 'claude-4-opus', name: 'Claude 4 Opus' },
+    ...extraModels,
   ]
   const reasoningValues = [
     { value: 'low', name: 'Low' },
@@ -124,11 +125,18 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
           if (onSessionNew) await onSessionNew(message.params, peer)
           result = { sessionId: 'discovery-session', configOptions: configOptions('gemini-4-neon') }
         } else if (message.method === 'session/set_config_option') {
-          result = { configOptions: configOptions(message.params.value) }
+          result = await onSelect?.(message.params, peer) ?? { configOptions: configOptions(message.params.value) }
         } else if (message.method === 'session/prompt') {
-          const scripted = onPrompt?.(message.params, peer)
-          if (scripted) await scripted
-          result = { stopReason: 'end_turn' }
+          const scripted = await onPrompt?.(message.params, peer)
+          if (scripted?.stopReason) {
+            result = scripted
+          } else {
+            peer.notify('session/update', {
+              sessionId: message.params.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } },
+            })
+            result = { stopReason: 'end_turn' }
+          }
         }
         send({ id: message.id, result })
       }
@@ -197,14 +205,6 @@ test('loads the model catalog once when the plugin is applied', async () => {
       id: 'claude-4-opus',
       name: 'Claude 4 Opus',
       inputModalities: ['text', 'image'],
-      reasoning: {
-        efforts: [
-          { id: 'low', name: 'Low' },
-          { id: 'medium', name: 'Medium' },
-          { id: 'high', name: 'High' },
-        ],
-        defaultEffort: 'medium',
-      },
     },
   ])
   await adapter.listModels('antigravity')
@@ -214,6 +214,102 @@ test('loads the model catalog once when the plugin is applied', async () => {
   assert.equal(subprocess.counts.spawn, 1)
   assert.equal(subprocess.counts.resolveExecutable, 1)
   cleanup()
+})
+
+test('a 20-model catalog serves the default call without probing other models and shares selected-model probes', async t => {
+  const switched = []
+  const subprocess = acpSubprocess({
+    extraModels: Array.from({ length: 18 }, (_, i) => ({ value: `extra-${i}` })),
+    onSelect({ configId, value }) {
+      if (configId !== 'model') return
+      switched.push(value)
+      if (value === 'claude-4-opus') return { configOptions: [{
+        id: 'thought_level', type: 'select', currentValue: 'max', options: [{ value: 'max' }],
+      }] }
+    },
+  })
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, {}))
+  const provider = 'antigravity'
+  assert.equal((await adapter.listModels(provider)).length, 20)
+  const call = await adapter.prepareCall(provider, 'gemini-4-neon-high')
+  assert.deepEqual(switched, [])
+  await Array.fromAsync(call.stream({ model: call.model.id, messages: [question] }))
+  assert.deepEqual(switched, ['gemini-4-neon'])
+  const other = 'claude-4-opus'
+  const [info, prepared] = await Promise.all([adapter.resolveModel(provider, other), adapter.prepareCall(provider, other)])
+  assert.equal(info.reasoning.defaultEffort, 'max')
+  assert.deepEqual(prepared.model.reasoning, info.reasoning)
+  assert.deepEqual((await adapter.resolveModel(provider, other)).reasoning, info.reasoning)
+  assert.deepEqual((await adapter.listModels(provider)).find(model => model.id === other).reasoning, info.reasoning)
+  assert.deepEqual(switched, ['gemini-4-neon', other])
+})
+
+test('a failed reasoning probe preserves the default alias and image bytes and retries only the selected model', async t => {
+  let attempts = 0
+  let prompt
+  const subprocess = acpSubprocess({
+    onSelect({ value }) {
+      if (value === 'claude-4-opus' && ++attempts === 1) throw new Error('ACP request timed out')
+    },
+    onPrompt(params) { prompt = params.prompt },
+  })
+  const scope = new Context()
+  t.after(() => scope.fiber.dispose())
+  const attachments = { async readImageRequest() { return { data: Uint8Array.of(42), mediaType: 'image/png' } } }
+  const { ctx } = contextFor({ subprocess, attachments })
+  ctx.llm = new LlmRuntime(scope)
+  t.after(apply(ctx, {}))
+  const provider = 'antigravity'
+  const other = 'claude-4-opus'
+  const failedProbe = await ctx.llm.prepareCall({ provider, model: other })
+  assert.equal(failedProbe.config.reasoningEffort, undefined)
+  assert.deepEqual(failedProbe.inputModalities, ['text', 'image'])
+  const call = await ctx.llm.prepareCall({ provider, model: 'gemini-4-neon-high' })
+  assert.equal(call.config.reasoningEffort, 'medium')
+  await Array.fromAsync(call.stream({ ...call.config, messages: [{ role: 'user', content: [{
+    type: 'image', attachment: { attachmentId: 'sample', name: 'sample.png', mediaType: 'image/png', bytes: 1 },
+  }] }] }))
+  assert.ok(prompt.some(block => block.type === 'image' && block.data === 'Kg=='))
+  assert.equal((await ctx.llm.resolveModelInfo(provider, other)).reasoning.defaultEffort, 'medium')
+  assert.equal(attempts, 2)
+})
+
+test('CLI fallback preserves confirmed image capability and leaves unobserved capability unknown', async t => {
+  for (const initialized of [true, false]) {
+    let restored = false
+    const subprocess = acpSubprocess({ onSessionNew() { if (!restored) throw new Error('catalog unavailable') } })
+    const spawn = subprocess.spawn
+    subprocess.spawn = options => {
+      if (options.argv[1] === 'acp') {
+        if (!initialized && !restored) throw new Error('could not start ACP')
+        return spawn(options)
+      }
+      assert.equal(options.argv[1], 'models')
+      return {
+        done: Promise.resolve({ exitCode: 0 }),
+        collected: { stdout: { readFrom: async () => ({ text: 'fallback\tFallback' }) } },
+        async waitForExit() {},
+      }
+    }
+    let adapter
+    const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
+    let disabled = []
+    t.after(apply(ctx, { disabledModels: { get: () => disabled } }))
+    const [listed] = await adapter.listModels('antigravity')
+    const selected = await adapter.resolveModel('antigravity', listed.id)
+    assert.equal(selected.id, 'fallback')
+    for (const model of [listed, selected]) {
+      assert.deepEqual(model.inputModalities, initialized ? ['text', 'image'] : undefined)
+    }
+    restored = true
+    const options = { model: 'gemini-4-neon-high', messages: [question] }
+    disabled = ['gemini-4-neon']
+    await assert.rejects(adapter.stream(options).next(), { code: 'MODEL_DISABLED' })
+    disabled = []
+    assert.equal((await Array.fromAsync(adapter.stream(options))).at(-1).reason.kind, 'stop')
+  }
 })
 
 test('a clean ACP exit releases the shutdown grace timer', async t => {
@@ -625,6 +721,29 @@ test('one MCP batch hands ordered native calls to DSH and replays their distinct
   }
 })
 
+for (const [label, stopReason, output, kind, code] of [
+  ['usage only', 'end_turn', '', 'error', 'EMPTY_RESPONSE'],
+  ['refusal with text', 'refusal', 'agent_message_chunk', 'error', 'CONTENT_REFUSED'],
+  ['refusal without text', 'refusal', '', 'error', 'CONTENT_REFUSED'],
+  ['reasoning only', 'end_turn', 'agent_thought_chunk', 'stop'],
+  ['token limit', 'max_tokens', '', 'max-tokens'],
+  ['ACP cancellation', 'cancelled', '', 'aborted', 'ABORTED'],
+]) test(`classifies a completed ACP prompt: ${label}`, async t => {
+  const usage = { inputTokens: 3, outputTokens: 1 }
+  const adapter = registerFixture(t, {
+    onPrompt({ sessionId }, peer) {
+      if (output) peer.notify('session/update', { sessionId, update: { sessionUpdate: output, content: { type: 'text', text: 'sample' } } })
+      return { stopReason, usage }
+    },
+  })
+  const chunks = await turn(adapter, {})
+  assert.deepEqual(chunks.at(-2), { type: 'usage', usage })
+  const finish = chunks.at(-1)
+  assert.equal(finish.type, 'finish')
+  assert.equal(finish.reason.kind, kind)
+  assert.equal(finish.reason.failure?.code, code)
+})
+
 test('ACP notifications and tool-shaped text remain display content', async t => {
   let endpoint
   const fakeCall = JSON.stringify({ name: marker.name, arguments: { position: 12 } })
@@ -638,6 +757,7 @@ test('ACP notifications and tool-shaped text remain display content', async t =>
         peer.notify('session/update', { sessionId, update: { sessionUpdate, ...toolCall } })
       }
       peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fakeCall } } })
+      return { stopReason: 'end_turn' }
     },
   })
   const chunks = await turn(adapter, { tools: [marker] })

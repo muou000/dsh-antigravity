@@ -47,7 +47,7 @@ export function findReasoningOption(configOptions) {
   ))
 }
 
-function reasoningInfo(configOptions) {
+export function reasoningInfo(configOptions) {
   const option = findReasoningOption(configOptions)
   if (!option) return undefined
 
