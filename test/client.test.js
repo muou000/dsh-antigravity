@@ -232,6 +232,34 @@ test('retries a runtime settings save once after a revision conflict', async t =
   assert.ok(hasText(editor.render(), text.configSaved))
 })
 
+test('saving again after a merge preserves other windows\' edits without another write', async t => {
+  let current = view(1, [])
+  const writes = []
+  const settings = {
+    describe: async () => ok({ writable: true, namespaces: [current] }),
+    async mutate(_ns, operations, revision) {
+      writes.push(Array.from(operations, op => op.path.at(-1)))
+      if (revision !== current.revision) return fail('settings/conflict')
+      const value = { ...current.value }
+      for (const op of operations) value[op.path.at(-1)] = op.value
+      current = { ...current, revision: revision + 1, value }
+      return ok(current)
+    },
+  }
+  const { section, text } = await mount(t, { settings })
+  const editor = section('ConfigEditor')
+  const tree = await editor.settle()
+  one(tree, el => el.props.name === 'model').props.onChange({ target: { value: ' model-b ' } })
+  current = { ...current, revision: 2, value: { ...current.value, cwd: 'external-dir' } }
+  await button(editor.render(), text.saveConfig).props.onClick()
+  const saved = editor.render()
+  assert.equal(one(saved, el => el.props.name === 'cwd').props.value, 'external-dir')
+  assert.equal(one(saved, el => el.props.name === 'model').props.value, 'model-b')
+  await button(saved, text.saveConfig).props.onClick()
+  assert.deepEqual(writes, [['model'], ['model']])
+  assert.equal(current.value.cwd, 'external-dir')
+})
+
 test('asks before overwriting a runtime field changed elsewhere', async t => {
   let reads = 0
   const writes = []

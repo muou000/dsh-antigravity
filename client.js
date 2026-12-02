@@ -292,6 +292,18 @@ window.__ModuleLoader__.load({
         error ? message(t(error), true) : null)
     }
 
+    function configDraft(snapshot) {
+      const profile = profileAt(snapshot.view, snapshot.provider.settingsPath)
+      return {
+        executable: typeof profile.executable === 'string' && profile.executable.length > 0 ? profile.executable : 'agy',
+        cwd: typeof profile.cwd === 'string' ? profile.cwd : '',
+        model: typeof profile.model === 'string' && profile.model.length > 0 ? profile.model : 'gemini-4-neon-high',
+        authMethod: typeof profile.authMethod === 'string' ? profile.authMethod : '',
+        requestTimeoutMs: String(Number.isFinite(profile.requestTimeoutMs) ? profile.requestTimeoutMs : 180000),
+        shutdownGraceMs: String(Number.isFinite(profile.shutdownGraceMs) ? profile.shutdownGraceMs : 5000),
+      }
+    }
+
     function ConfigEditor({ ops, t }) {
       const [snapshot, setSnapshot] = useState(null)
       const [draft, setDraft] = useState(null)
@@ -306,16 +318,8 @@ window.__ModuleLoader__.load({
           try {
             const current = await ops.readSettings()
             if (!live) return
-            const profile = profileAt(current.view, current.provider.settingsPath)
             setSnapshot(current)
-            setDraft({
-              executable: typeof profile.executable === 'string' && profile.executable.length > 0 ? profile.executable : 'agy',
-              cwd: typeof profile.cwd === 'string' ? profile.cwd : '',
-              model: typeof profile.model === 'string' && profile.model.length > 0 ? profile.model : 'gemini-4-neon-high',
-              authMethod: typeof profile.authMethod === 'string' ? profile.authMethod : '',
-              requestTimeoutMs: String(Number.isFinite(profile.requestTimeoutMs) ? profile.requestTimeoutMs : 180000),
-              shutdownGraceMs: String(Number.isFinite(profile.shutdownGraceMs) ? profile.shutdownGraceMs : 5000),
-            })
+            setDraft(configDraft(current))
             setStatus(null)
           } catch {
             // With no draft, the settled view offers a retry.
@@ -374,13 +378,18 @@ window.__ModuleLoader__.load({
             if (!current.writable) throw new Error('settings/read-only')
             const result = await ops.mutate(provider.settingsNs, operations, current.view.revision)
             if (result.ok) {
-              setSnapshot({ provider, writable: true, view: result.value })
+              const saved = { ...current, view: result.value }
+              setSnapshot(saved)
+              setDraft(configDraft(saved))
               setStatus('configSaved')
               return
             }
             if (result.error?.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error?.code ?? 'settings/write-failed')
             current = await ops.readSettings(provider)
+            const rebased = configDraft(current)
+            for (const name of Object.keys(changed)) rebased[name] = draft[name]
             setSnapshot(current)
+            setDraft(rebased)
             const latest = profileAt(current.view, current.provider.settingsPath)
             const overlaps = Object.keys(changed).some(name => {
               const actual = comparable(name, latest[name])
