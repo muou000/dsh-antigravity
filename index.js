@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { createInterface } from 'node:readline'
 import z from '@deepseek-ai/schemastery'
 import { randomUUID } from 'node:crypto'
+import manifest from './package.json' with { type: 'json' }
 import { openToolBridge } from './tool-bridge.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
@@ -20,7 +21,7 @@ import {
 export const name = 'llm-antigravity'
 export const inject = ['llm', 'subprocess', 'attachments']
 
-const PLUGIN_VERSION = '0.4.0'
+const PLUGIN_VERSION = manifest.version
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1
@@ -707,6 +708,11 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async resolveModel(provider, model) {
+    const route = await this.resolveRoute(provider, model)
+    return route.metadata
+  }
+
+  async resolveRoute(provider, model) {
     const { models, defaultModelId, supportsImages } = await this.catalogPromise
     const resolved = resolveCatalogModel(models, model)
     const info = resolved?.model ?? resolveDefaultAlias(
@@ -720,11 +726,14 @@ class AntigravityAdapter extends LlmAdapter {
       throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Models.`, 'MODEL_DISABLED')
     }
     return {
-      provider,
-      id: info?.id ?? model,
-      name: info?.name ?? model,
-      inputModalities: supportsImages ? ['text', 'image'] : ['text'],
-      ...(info?.reasoning ? { reasoning: info.reasoning } : {}),
+      selectedModel: info?.id ?? model,
+      metadata: {
+        provider,
+        id: model,
+        name: info?.name ?? model,
+        inputModalities: supportsImages ? ['text', 'image'] : ['text'],
+        ...(info?.reasoning ? { reasoning: info.reasoning } : {}),
+      },
     }
   }
 
@@ -734,7 +743,7 @@ class AntigravityAdapter extends LlmAdapter {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
     }
-    const { id: selectedModel } = await this.resolveModel(PROVIDER, options.model || config.model)
+    const { selectedModel } = await this.resolveRoute(PROVIDER, options.model || config.model)
 
     let client
     let sessionId

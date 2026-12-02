@@ -4,6 +4,8 @@ import { PassThrough, Readable } from 'node:stream'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { apply } from '../index.js'
 
 function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {} } = {}) {
@@ -208,10 +210,25 @@ test('loads the model catalog once when the plugin is applied', async () => {
   await adapter.listModels('antigravity')
   const resolved = await adapter.resolveModel('antigravity', 'gemini-4-neon-high')
 
-  assert.equal(resolved.id, 'gemini-4-neon')
+  assert.equal(resolved.id, 'gemini-4-neon-high')
   assert.equal(subprocess.counts.spawn, 1)
   assert.equal(subprocess.counts.resolveExecutable, 1)
   cleanup()
+})
+
+test('DSH prepares the default alias and dispatches it to the ACP catalog model', async t => {
+  const scope = new Context()
+  t.after(() => scope.fiber.dispose())
+  const { ctx } = contextFor({ subprocess: acpSubprocess() })
+  ctx.llm = new LlmRuntime(scope)
+  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+
+  const model = 'gemini-4-neon-high'
+  const call = await ctx.llm.prepareCall({ provider: 'antigravity', model })
+  assert.equal(call.config.model, model)
+  assert.equal(call.config.reasoningEffort, 'medium')
+  const chunks = await Array.fromAsync(call.stream({ ...call.config, messages: [question] }))
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
 })
 
 test('sends image bytes and file handles as ordered ACP content blocks', async () => {
@@ -324,7 +341,7 @@ test('model switches update without restarting and apply to stored requests and 
     assert.equal(subprocess.counts.spawn, 1)
     disabled = ['claude-4-opus']
     assert.deepEqual((await adapter.listModels(provider)).map(model => model.id), [ids[0]])
-    assert.equal((await adapter.resolveModel(provider, 'gemini-4-neon-high')).id, ids[0])
+    assert.equal((await adapter.resolveModel(provider, 'gemini-4-neon-high')).id, 'gemini-4-neon-high')
   } finally { cleanup() }
 })
 
