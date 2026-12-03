@@ -941,7 +941,7 @@ test('the standalone cat request generates one durable image without workspace t
     onPrompt({ sessionId, prompt }, peer) {
       prompts++
       assert.equal(prompt.length, 1)
-      assert.match(prompt[0].text, /native generate_image tool/)
+      assert.match(prompt[0].text, /generate_image is available, use it directly/)
       assert.match(prompt[0].text, /猫咪/)
       peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: png } })
       return { stopReason: 'end_turn' }
@@ -951,6 +951,32 @@ test('the standalone cat request generates one durable image without workspace t
   const chunks = await turn(adapter, { messages, tools: [marker] })
   assert.equal(prompts, 1)
   assert.deepEqual(chunks.filter(item => item.type === 'block-end').map(item => item.block), [{ type: 'image', attachment: savedImage }])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
+test('explicit cat request works when ACP offers only the image-generator subagent', async t => {
+  let grants = 0
+  const adapter = registerFixture(t, {
+    sessionId: '49351b3b-f125-4881-91cf-6fbe470ced1d',
+    onSessionNew({ mcpServers }) { assert.deepEqual(mcpServers, []) },
+    async onPrompt({ sessionId, prompt }, peer) {
+      const instruction = prompt[0].text
+      assert.match(instruction, /invoke_subagent.*TypeName "image-generator"/)
+      assert.doesNotMatch(instruction, /Do not call any other tool/i)
+      assert.match(instruction, /一张猫咪图片$/)
+      const { outcome } = await peer.request('session/request_permission', { sessionId, toolCall: {
+        name: 'invoke_subagent', toolCallId: 'cat', rawInput: { TypeName: 'image-generator', Role: 'Cat Image Generator', Prompt: '一张猫咪图片' },
+      }, options: [{ kind: 'allow_once', optionId: 'once' }] })
+      assert.deepEqual(outcome, { outcome: 'selected', optionId: 'once' })
+      grants++
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: png } })
+      return { stopReason: 'end_turn' }
+    },
+  }, imageStore)
+  const messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '生图：一张猫咪图片' }] }]
+  const chunks = await turn(adapter, { messages, tools: [marker] })
+  assert.equal(grants, 1)
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block), [{ type: 'image', attachment: savedImage }])
   assert.equal(chunks.at(-1).reason.kind, 'stop')
 })
 

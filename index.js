@@ -956,7 +956,7 @@ class AntigravityAdapter extends LlmAdapter {
       }
 
       const promptBlocks = description ? [textBlock(
-        `Generate one image using your native generate_image tool, without reference images. Use the description below. Do not call any other tool or copy the file. Wait for the image to finish. The client will display it. Do not include paths or Markdown image links in your reply.\n\n${description}`,
+        `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
       )] : await promptContent(
         options,
         this.attachments,

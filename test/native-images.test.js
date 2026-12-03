@@ -22,7 +22,7 @@ function request(sessionId, rawInput = input) {
   return { sessionId, toolCall: { name: 'generate_image', toolCallId: 'img-1', rawInput }, options: [always, once] }
 }
 function observeGenerator(subject) {
-  const tool = { toolCallId: 'img-1', name: 'invoke_subagent', rawInput: { Prompt: 'Generate a circle', Role: 'Image Generator', TypeName: 'image-generator' } }
+  const tool = { toolCallId: 'img-1', name: 'invoke_subagent', rawInput: { Prompt: 'Generate a circle', Role: 'Cat Image Generator', TypeName: 'image-generator' } }
   subject.observe({ ...tool, sessionUpdate: 'tool_call', status: 'in_progress' })
   subject.observe({ sessionUpdate: 'tool_call_update', toolCallId: tool.toolCallId, status: 'completed' })
 }
@@ -38,6 +38,20 @@ test('grants one safe generation request for this session', async t => {
   ]) assert.equal(subject.permission(params), undefined)
   assert.deepEqual(subject.permission(valid), { outcome: 'selected', optionId: once.optionId })
   assert.equal(subject.permission(valid), undefined)
+})
+test('grants the built-in image delegate once with a caller-selected display label', async t => {
+  const ctx = await setup(t)
+  const subject = await createNativeImages(ctx)
+  const args = { TypeName: 'image-generator', Role: 'Cat Image Generator', Prompt: '一张猫咪图片' }
+  const delegate = (rawInput, sessionId = ctx.sessionId) => ({ sessionId, toolCall: { name: 'invoke_subagent', rawInput }, options: [always, once] })
+  for (const params of [delegate({ ...args, TypeName: 'other' }), delegate({ ...args, ImagePaths: ['some.png'] }),
+    delegate(args, randomUUID()), { ...delegate(args), options: [always] },
+    { ...delegate(args), toolCall: { ...delegate(args).toolCall, args: { ...args, TypeName: 'other' } } }]) {
+    assert.equal(subject.permission(params), undefined)
+  }
+  assert.deepEqual(subject.permission(delegate(args)), { outcome: 'selected', optionId: once.optionId })
+  assert.equal(subject.permission(request(ctx.sessionId)), undefined)
+  assert.equal(subject.permission(delegate(args)), undefined)
 })
 test('imports only a new regular file in this image session', async t => {
   const ctx = await setup(t)

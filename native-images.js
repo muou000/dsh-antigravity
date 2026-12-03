@@ -13,6 +13,15 @@ function safeImageArgs(args) {
     (args.ImagePaths === undefined || (Array.isArray(args.ImagePaths) && !args.ImagePaths.length))
 }
 
+function isImageCall(name, args) {
+  if (name === 'generate_image') return safeImageArgs(args)
+  // Role is a display label chosen by the caller. TypeName selects the agent.
+  return name === 'invoke_subagent' && args?.TypeName === 'image-generator' &&
+    typeof args.Prompt === 'string' && Boolean(args.Prompt.trim()) &&
+    typeof args.Role === 'string' && Boolean(args.Role.trim()) &&
+    Object.keys(args).every(key => ['TypeName', 'Role', 'Prompt'].includes(key))
+}
+
 // agy 1.5.22 copies the image-generator subagent's output into the parent
 // session's brain directory. Neither assistant prose nor tool output selects
 // any path we open. Only new immediate children of this exact session qualify.
@@ -39,8 +48,8 @@ export async function createNativeImages({ sessionId, signal, brainRoot = join(h
     permission(params) {
       if (signal?.aborted || granted || params?.sessionId !== sessionId) return
       const tool = params.toolCall
-      if (tool?.name !== 'generate_image' || !safeImageArgs(tool.rawInput ?? tool.args)) return
-      if (tool.args !== undefined && !safeImageArgs(tool.args)) return
+      if (!tool || !isImageCall(tool.name, tool.rawInput ?? tool.args)) return
+      if (tool.args !== undefined && !isImageCall(tool.name, tool.args)) return
       const once = Array.isArray(params.options) && params.options.find(o => o?.kind === 'allow_once' && typeof o.optionId === 'string' && o.optionId)
       if (!once || params.options.filter(o => o?.optionId === once.optionId).length !== 1) return
       granted = true
@@ -51,8 +60,7 @@ export async function createNativeImages({ sessionId, signal, brainRoot = join(h
       const id = update.toolCallId
       if (typeof id !== 'string' || !id) return
       const args = update.args ?? update.rawInput
-      const imageAgent = update.name === 'invoke_subagent' && args?.TypeName === 'image-generator' && args?.Role === 'Image Generator'
-      if (imageAgent || (update.name === 'generate_image' && safeImageArgs(args))) calls.add(id)
+      if (isImageCall(update.name, args)) calls.add(id)
       if (calls.has(id) && update.status === 'completed') completed = true
     },
     async collect() {
