@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { Context } from '@deepseek-ai/cordis'
-import { LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { apply, Config } from '../index.js'
 
 function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {} } = {}) {
@@ -33,7 +33,7 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
   return { ctx, disposed }
 }
 
-function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel, onSelect, extraModels = [] } = {}) {
+function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel, onSelect, extraModels = [], sessionId = 'discovery-session' } = {}) {
   let spawnCount = 0
   let resolveExecutableCount = 0
   const modelValues = [
@@ -74,7 +74,8 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
     },
     spawn(options) {
       spawnCount += 1
-      assert.deepEqual(options.argv, ['agy', 'acp'])
+      const imageArgs = options.argv.includes('--agent') ? ['--agent', 'image-generator', '--include-default-customizations=false'] : []
+      assert.deepEqual(options.argv, ['agy', 'acp', ...imageArgs])
       const stdout = new PassThrough()
       const stderr = Readable.from([])
       let resolveDone
@@ -123,7 +124,7 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
           }
         } else if (message.method === 'session/new') {
           if (onSessionNew) await onSessionNew(message.params, peer)
-          result = { sessionId: 'discovery-session', configOptions: configOptions('gemini-4-neon') }
+          result = { sessionId, configOptions: configOptions('gemini-4-neon') }
         } else if (message.method === 'session/set_config_option') {
           result = await onSelect?.(message.params, peer) ?? { configOptions: configOptions(message.params.value) }
         } else if (message.method === 'session/prompt') {
@@ -548,9 +549,9 @@ const marker = {
 }
 const question = { role: 'user', content: [{ type: 'text', text: 'Read marker 7.' }] }
 
-function registerFixture(t, hooks) {
+function registerFixture(t, hooks, attachments) {
   let adapter
-  const { ctx } = contextFor({ subprocess: acpSubprocess(hooks), onAdapter(value) { adapter = value } })
+  const { ctx } = contextFor({ subprocess: acpSubprocess(hooks), attachments, onAdapter(value) { adapter = value } })
   t.after(apply(ctx, { requestTimeoutMs: 3000, shutdownGraceMs: 100 }))
   return adapter
 }
@@ -814,4 +815,75 @@ test('rejects an ignored MCP endpoint before prompting and closes it', async t =
   await assert.rejects(turn(adapter, { tools: [marker] }), { code: 'TOOL_BRIDGE_UNAVAILABLE' })
   assert.equal(prompts, 0)
   await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
+})
+
+
+const pngData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOmcAAAAASUVORK5CYII='
+const png = { type: 'image', data: pngData, mimeType: 'image/png' }
+const savedImage = { attachmentId: `sha256:${'a'.repeat(64)}`, name: 'image.png', bytes: Buffer.from(pngData, 'base64').length,
+  width: 1, height: 1, mediaType: 'image/png' }
+const imageStore = {
+  imageLimits: { maxImageBytes: 4096, maxImagesPerMessage: 5, maxMessageImageBytes: 8192, mediaTypes: ['image/png'] },
+  async saveImage(input) {
+    assert.deepEqual(Buffer.from(input.data), Buffer.from(pngData, 'base64'))
+    return savedImage
+  },
+}
+
+for (const kind of ['image-only', 'mixed', 'resource-only']) test(`assembles durable ${kind} ACP output`, async t => {
+  const mixed = kind === 'mixed'
+  const single = kind === 'resource-only' ? { type: 'resource', resource: { blob: pngData, mimeType: 'image/png' } } : png
+  const adapter = registerFixture(t, { supportsImages: false, onPrompt({ sessionId }, peer) {
+    const chunks = mixed ? [{ type: 'text', text: 'before' }, png, { type: 'text', text: 'after' }] : [single]
+    for (const content of chunks) peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content } })
+    return { stopReason: 'end_turn' }
+  } }, imageStore)
+  const stream = await turn(adapter)
+  const assembler = new BlockAssembler()
+  for (const item of stream) assembler.push(item)
+  assert.deepEqual(assembler.finish, { kind: 'stop' })
+  const image = { type: 'image', attachment: savedImage }
+  assert.deepEqual(assembler.blocks(), mixed ? [{ type: 'text', text: 'before' }, image, { type: 'text', text: 'after' }] : [image])
+  assert.ok(!JSON.stringify(stream).includes(pngData))
+})
+
+test('explicit image mode isolates the prompt and reports a missing artifact', async t => {
+  const dirs = []
+  const adapter = registerFixture(t, {
+    sessionId: '27f63e67-12ca-4b07-9ae8-9a14215d7ce3',
+    onSessionNew({ cwd, mcpServers }) { dirs.push(cwd); assert.deepEqual(mcpServers, []) },
+    onPrompt({ prompt }) {
+      assert.equal(prompt.length, 1)
+      assert.match(prompt[0].text, /white background/)
+      assert.ok(!prompt[0].text.includes('private history'))
+    },
+  }, imageStore)
+  const request = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '生图：a red circle on a white background' }] }
+  const injected = { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'time reminder' }] }
+  const chunks = await turn(adapter, { system: 'private history', messages: [question, request, injected], tools: [marker] })
+  assert.notEqual(dirs[0], dirs[1])
+  assert.equal(chunks.at(-1).reason.failure.code, 'IMAGE_NOT_GENERATED')
+})
+
+test('a submitted image request is not automatically retried on an ambiguous timeout', async t => {
+  const adapter = registerFixture(t, {
+    sessionId: 'f879eee8-c2d7-4cb4-919b-88c54b0a0867',
+    onPrompt() { throw new Error('ACP request timed out: session/prompt') },
+  }, imageStore)
+  const messages = [{ role: 'user', content: [{ type: 'text', text: '/image a red circle' }] }]
+  await assert.rejects(turn(adapter, { messages }), { code: 'IMAGE_GENERATION_INTERRUPTED' })
+})
+
+test('replayed or injected commands cannot trigger another image request', async t => {
+  const imageRequest = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '/image puppy' }] }
+  const assistant = { role: 'assistant', content: [{ type: 'image', attachment: savedImage }] }
+  let prompts = []
+  const adapter = registerFixture(t, { supportsImages: false, onPrompt({ prompt }) { prompts.push(prompt) } })
+  for (const messages of [[imageRequest, assistant, question], [question, { ...imageRequest, source: { kind: 'relay' } }]]) {
+    const chunks = await turn(adapter, { messages })
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+  }
+  assert.ok(prompts[0].some(block => block.text?.includes('Previously generated image')))
+  assert.ok(prompts.every(blocks => blocks.length > 1))
+  await assert.rejects(turn(adapter, { messages: [{ ...imageRequest, content: [{ type: 'text', text: '/生图' }] }] }), { code: 'INVALID_IMAGE_PROMPT' })
 })

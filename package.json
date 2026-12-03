@@ -13,6 +13,8 @@
   },
   "files": [
     "index.js",
+    "image-output.js",
+    "native-images.js",
     "tool-bridge.js",
     "model-catalog.js",
     "auth.js",

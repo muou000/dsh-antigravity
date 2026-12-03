@@ -5,6 +5,10 @@ import { createInterface } from 'node:readline'
 import z from '@deepseek-ai/schemastery'
 import { randomUUID } from 'node:crypto'
 import manifest from './package.json' with { type: 'json' }
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { createNativeImages } from './native-images.js'
+import { createImageOutput } from './image-output.js'
 import { openToolBridge } from './tool-bridge.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
@@ -217,6 +221,10 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
           addText(`[image attachment ${String(ref?.name ?? '')}${path ? `: ${path}` : ''} was offloaded]`)
           continue
         }
+        if (!supportsImages && role === 'assistant') {
+          addText(`[Previously generated image: ${String(ref?.name ?? 'image')}]`)
+          continue
+        }
         if (!supportsImages) throw new LlmError('The Antigravity ACP agent does not advertise image prompt support.', 'IMAGE_NOT_SUPPORTED')
         if (!attachments || typeof attachments.readImageRequest !== 'function') {
           throw new LlmError('The DSH attachment service cannot read image request bytes.', 'ATTACHMENT_UNAVAILABLE')
@@ -251,6 +259,28 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
   }
   addText('Respond to the latest user message. The surrounding role sections are conversation history.')
   return content
+}
+
+// Producer-injected user-role reminders can follow the human message. Stop at
+// an assistant/tool reply so replaying history never repeats a paid generation.
+function imageRequest(options) {
+  if (options.purpose) return
+  const messages = options.messages ?? []
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role === 'assistant' || message.role === 'tool') return
+    if (message.role !== 'user' || (message.source && message.source.kind !== 'user')) continue
+    const first = message.content?.[0]
+    if (first?.type !== 'text') return
+    const match = /^(?:\/(?:image|生图)(?=\s|$)\s*|生图\s*[：:]\s*)/iu.exec(first.text.trimStart())
+    if (!match) return
+    if (message.content.some(block => block.type !== 'text')) {
+      throw new LlmError('生图指令目前接受文字描述。 Image generation requires a text-only description.', 'INVALID_IMAGE_PROMPT')
+    }
+    const description = [first.text.trimStart().slice(match[0].length), ...message.content.slice(1).map(block => block.text)].join('\n').trim()
+    if (!description) throw new LlmError('请在生图指令后描述画面，例如「生图：白底红圆」。 Add a description after /image.', 'INVALID_IMAGE_PROMPT')
+    return description
+  }
 }
 
 function resolvedCwd(config) {
@@ -407,10 +437,10 @@ class AcpClient {
   }
 }
 
-async function spawnAcp(subprocess, config, signal) {
+async function spawnAcp(subprocess, config, signal, args = []) {
   const executable = await subprocess.resolveExecutable('agy', undefined, signal)
   const handle = subprocess.spawn({
-    argv: [executable, 'acp'],
+    argv: [executable, 'acp', ...args],
     cwd: resolvedCwd(config),
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
     graceMs: config.shutdownGraceMs,
@@ -783,12 +813,18 @@ class AntigravityAdapter extends LlmAdapter {
     let closeSupported = false
     let cancelled = false
     let abortHandler
+    let imageCwd
+    let nativeImages
     try {
+      const description = imageRequest(options)
       const state = await waitForCatalog(catalog ?? this.catalogFor(config), options.signal)
       const model = options.model || config.model
       const catalogModel = this.routeModel(model, state)
       options.signal?.throwIfAborted()
-      const spawned = await spawnAcp(this.subprocess, config, options.signal)
+      if (description) imageCwd = await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-image-'))
+      const callConfig = imageCwd ? { ...config, cwd: imageCwd } : config
+      const imageArgs = description ? ['--agent', 'image-generator', '--include-default-customizations=false'] : []
+      const spawned = await spawnAcp(this.subprocess, callConfig, options.signal, imageArgs)
       client = spawned.client
       const updates = new AsyncQueue()
       client.updateHandler = params => {
@@ -840,13 +876,13 @@ class AntigravityAdapter extends LlmAdapter {
         }
       }
 
-      if (options.tools?.length) {
+      if (!description && options.tools?.length) {
         bridge = await openToolBridge(options.tools, calls => updates.push({ kind: 'tool', calls }))
       }
       let created
       try {
         created = await client.request('session/new', {
-          cwd: resolvedCwd(config), mcpServers: bridge ? [bridge.server] : [],
+          cwd: resolvedCwd(callConfig), mcpServers: bridge ? [bridge.server] : [],
         })
       } catch (error) {
         if (/authentication required/i.test(String(error?.message ?? error))) {
@@ -918,7 +954,9 @@ class AntigravityAdapter extends LlmAdapter {
         return
       }
 
-      const promptBlocks = await promptContent(
+      const promptBlocks = description ? [textBlock(
+        `Generate one image using your native generate_image tool, without reference images. Use the description below. Do not call any other tool or copy the file. Wait for the image to finish. The client will display it. Do not include paths or Markdown image links in your reply.\n\n${description}`,
+      )] : await promptContent(
         options,
         this.attachments,
         supportsImages,
@@ -944,6 +982,13 @@ class AntigravityAdapter extends LlmAdapter {
           if (once) return { outcome: 'selected', optionId: once.optionId }
         }
         bridge.arm()
+      } else if (description) {
+        nativeImages = await createNativeImages({
+          sessionId, signal: options.signal, maxBytes: this.attachments?.imageLimits?.maxImageBytes,
+        })
+        client.permissionHandler = params => {
+          if (!cancelled && !options.signal?.aborted && params?.sessionId === sessionId) return nativeImages.permission(params)
+        }
       }
       const promptPromise = client.request('session/prompt', {
         sessionId,
@@ -955,12 +1000,24 @@ class AntigravityAdapter extends LlmAdapter {
       })
       void promptPromise
 
-      let text = ''
-      let reasoning = ''
+      const imageOutput = createImageOutput(this.attachments, options.signal)
+      let nextIndex = 0
+      let activeText
+      let hasContent = false
+      let imageCount = 0
       let usage
-      let textStarted = false
-      let reasoningStarted = false
       let response
+      function endText() {
+        const { index, type, text } = activeText
+        activeText = undefined
+        return { type: 'block-end', index, block: { type, text } }
+      }
+      function imageBlock(attachment) {
+        imageCount++
+        hasContent = true
+        // No partial image exists: publish only the durable, completed block.
+        return { type: 'block-end', index: nextIndex++, block: { type: 'image', attachment } }
+      }
       while (!response) {
         const item = await updates.shift()
         if (cancelled || options.signal?.aborted || item.kind === 'abort') {
@@ -980,40 +1037,44 @@ class AntigravityAdapter extends LlmAdapter {
           break
         }
         const update = item.update
-        if (update?.sessionUpdate === 'agent_message_chunk') {
+        nativeImages?.observe(update)
+        const content = update?.content
+        const inlineImage = content?.type === 'image' || (content?.type === 'resource' &&
+          typeof content.resource?.blob === 'string' && /^image\//i.test(content.resource.mimeType))
+        if (update?.sessionUpdate === 'agent_message_chunk' && inlineImage) {
+          if (activeText) yield endText()
+          yield imageBlock(await imageOutput.saveInline(update.content))
+        } else if (update?.sessionUpdate === 'agent_message_chunk' || update?.sessionUpdate === 'agent_thought_chunk') {
           const delta = updateText(update)
           if (delta.length > 0) {
-            if (!textStarted) {
-              textStarted = true
-              yield { type: 'block-start', index: 0, blockType: 'text' }
+            const type = update.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning'
+            if (activeText?.type !== type) {
+              if (activeText) yield endText()
+              activeText = { index: nextIndex++, type, text: '' }
+              yield { type: 'block-start', index: activeText.index, blockType: type }
             }
-            text += delta
-            yield { type: 'text-delta', index: 0, text: delta }
-          }
-        } else if (update?.sessionUpdate === 'agent_thought_chunk') {
-          const delta = updateText(update)
-          if (delta.length > 0) {
-            if (!reasoningStarted) {
-              reasoningStarted = true
-              yield { type: 'block-start', index: 1, blockType: 'reasoning' }
-            }
-            reasoning += delta
-            yield { type: 'reasoning-delta', index: 1, text: delta }
+            activeText.text += delta
+            hasContent = true
+            yield { type: `${type}-delta`, index: activeText.index, text: delta }
           }
         } else if (update?.sessionUpdate === 'usage_update') {
           usage = usageOf(update.usage)
         }
       }
 
-      if (textStarted) yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-      if (reasoningStarted) yield { type: 'block-end', index: 1, block: { type: 'reasoning', text: reasoning } }
+      client.permissionHandler = undefined
+      if (activeText) yield endText()
+      if (nativeImages && response?.stopReason === 'end_turn' && !imageCount) {
+        for (const { bytes, mimeType } of await nativeImages.collect()) {
+          yield imageBlock(await imageOutput.saveBytes(bytes, mimeType))
+        }
+      }
       const responseUsage = usageOf(response?.usage)
       if (responseUsage) usage = responseUsage
       if (usage) yield { type: 'usage', usage }
-      for (const [offset, call] of (toolCalls ?? []).entries()) {
+      for (const call of toolCalls ?? []) {
         if (cancelled || options.signal?.aborted) break
-        // Text and reasoning use indices 0 and 1 in this stream.
-        const index = offset + 2
+        const index = nextIndex++
         const block = { type: 'tool-call', id: randomUUID(), ...call }
         yield { type: 'block-start', index, blockType: 'tool-call' }
         if (cancelled || options.signal?.aborted) break
@@ -1022,15 +1083,26 @@ class AntigravityAdapter extends LlmAdapter {
         yield { type: 'block-end', index, block }
       }
       const finish = cancelled || options.signal?.aborted ? finishFor('cancelled', true)
-        : toolCalls ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false, textStarted || reasoningStarted)
-      yield { type: 'finish', reason: finish }
+        : toolCalls ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false, hasContent)
+      if (description && finish.kind !== 'aborted' && response?.stopReason === 'end_turn' && !imageCount) {
+        yield { type: 'finish', reason: { kind: 'error', failure: {
+          code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',
+        } } }
+      } else {
+        yield { type: 'finish', reason: finish }
+      }
       return
     } catch (error) {
       if (cancelled || options.signal?.aborted) {
         yield { type: 'finish', reason: finishFor('cancelled', true) }
         return
       }
-      throw asLlmError(error)
+      const failure = asLlmError(error)
+      // A request already submitted to agy may still have consumed image quota.
+      if (nativeImages && ['TIMEOUT', 'TRANSPORT'].includes(failure.code)) {
+        throw new LlmError(`${failure.message}. The image request may already have run. Retry manually.`, 'IMAGE_GENERATION_INTERRUPTED')
+      }
+      throw failure
     } finally {
       if (options.signal && abortHandler) options.signal.removeEventListener('abort', abortHandler)
       if (bridge) await bridge.close()
@@ -1040,6 +1112,7 @@ class AntigravityAdapter extends LlmAdapter {
       if (client) {
         try { await client.stop(config.shutdownGraceMs) } catch {}
       }
+      if (imageCwd) await rm(imageCwd, { recursive: true, force: true })
     }
   }
 }

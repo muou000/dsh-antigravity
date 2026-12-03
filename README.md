@@ -40,6 +40,18 @@ dsh plugin add @muou000/dsh-antigravity
 dsh plugin --profile <profile> add @muou000/dsh-antigravity
 ```
 
+## 在对话中生成图片
+
+选择 Antigravity 模型后，发送一条以 `生图：` 开头的消息，例如：
+
+```text
+生图：纯白正方形背景，中央一个红色实心圆，无文字、无阴影。
+```
+
+也可输入 `/image a red circle on white` 或 `/生图 白底红圆`。每条指令请求一张图，只使用这条消息里的文字描述。生成成功后，点击回复中的图片即可放大，重新打开会话也可以查看。生图使用当前 Antigravity 账号的额度，需要本机 `agy` 和账号支持原生生图。
+
+如果只收到错误提示，请先检查登录状态、可用额度和所选模型。若提示 `session/prompt` 超时，可在 Antigravity 设置中调高请求超时时间后重试。
+
 ## 功能介绍
 
 - 注册 `antigravity` 模型供应商，模型通过本机 `agy acp` 的 ACP 接口访问。

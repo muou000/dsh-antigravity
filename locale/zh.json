@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity 模型供应商",
-    "description": "通过本机 agy ACP 接入 Google Antigravity。在「设置 → 内置插件 → Antigravity」中使用 Google 登录，粘贴授权码或回调链接，并选择要启用的模型。模型目录和思考级别来自 ACP，目录不可用时回退到 agy models。"
+    "description": "通过本机 agy ACP 接入 Google Antigravity。在「设置 → 内置插件 → Antigravity」中使用 Google 登录，粘贴授权码或回调链接，并选择要启用的模型。模型目录和思考级别来自 ACP，目录不可用时回退到 agy models。在对话中输入「生图：白底红圆」即可请求一张图片。"
   }
 }
