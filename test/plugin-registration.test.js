@@ -154,7 +154,14 @@ function host({ subprocess, attachments, failRemoteRegistration = false }) {
         return () => { events.push(`unregister:${provider.name}`); registrations.delete(provider.name) }
       },
     },
-    get llm() { assert.fail('Antigravity must register through SubagentService') },
+    llm: {
+      registerAdapter(routes, adapter) {
+        assert.deepEqual(routes, ['antigravity'])
+        assert.equal(typeof adapter.listModels, 'function')
+        events.push('register:llm')
+        return () => { events.push('unregister:llm') }
+      },
+    },
   }
   return { ctx, events, registrations }
 }
@@ -187,15 +194,15 @@ function mounted(t, options = {}) {
   return { ...registration, agent, agy, start, run, unload }
 }
 
-test('apply registers only the isolated ACP subagent and primes discovery without a prompt', async t => {
+test('apply registers the main model and isolated ACP subagent, and discovers models without a prompt', async t => {
   const f = mounted(t)
   const discovery = await new Promise(resolve => setImmediate(() => resolve(catalogProcess(f.agy))))
   assert.ok(discovery)
   await discovery.done
-  assert.equal(name, 'antigravity-agent')
-  assert.deepEqual(inject, ['subagents', 'subprocess', 'attachments'])
+  assert.equal(name, 'llm-antigravity')
+  assert.deepEqual(inject, ['llm', 'subagents', 'subprocess', 'attachments', 'sessions'])
   assert.deepEqual(Object.keys(Config.dict), ['disabledModels'])
-  assert.deepEqual(f.events, ['register:antigravity', 'remote'])
+  assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
   assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })
   assert.deepEqual(f.agy.launches.map(({ argv }) => argv), [['agy', 'acp']])
@@ -203,14 +210,14 @@ test('apply registers only the isolated ACP subagent and primes discovery withou
   assert.equal(prompt(discovery).length, 0)
   await f.unload()
   assert.equal(f.registrations.size, 0)
-  assert.deepEqual(f.events, ['register:antigravity', 'remote', 'unregister:antigravity'])
+  assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote', 'unregister:antigravity', 'unregister:llm'])
 })
 
 test('apply unregisters the subagent if Remote installation fails', () => {
   const agy = fakeAgy()
   const f = host({ subprocess: agy.subprocess, failRemoteRegistration: true })
   assert.throws(() => apply(f.ctx, {}), /registration rejected/)
-  assert.deepEqual(f.events, ['register:antigravity', 'remote', 'unregister:antigravity'])
+  assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote', 'unregister:antigravity', 'unregister:llm'])
   assert.equal(f.registrations.size, 0)
   assert.deepEqual(agy.launches, [])
 })

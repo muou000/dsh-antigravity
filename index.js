@@ -2,50 +2,58 @@ import z from '@deepseek-ai/schemastery'
 import { createAgyStatus } from './agy-status.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
-import { createAgyCatalog, createAntigravityAgent } from './antigravity-agent.js'
+import { createAntigravityAgent } from './antigravity-agent.js'
+import { createMainAdapter } from './main-provider.js'
 
-// Keep the bundle entry id so upgrades preserve existing model switches.
-export const name = 'antigravity-agent'
-export const inject = ['subagents', 'subprocess', 'attachments']
+// Keep the existing bundle row so users retain their saved model switches.
+export const name = 'llm-antigravity'
+export const inject = ['llm', 'subagents', 'subprocess', 'attachments', 'sessions']
 
 export const Config = z.object({
   disabledModels: z.array(z.string()).default([]).volatile(),
 }).i18n({
-  en: { disabledModels: 'Model IDs disabled for the Antigravity subagent.' },
-  zh: { disabledModels: 'Antigravity 子代理无法使用的模型 ID。' },
+  en: { disabledModels: 'Model IDs disabled for Antigravity in chats and subagent tasks.' },
+  zh: { disabledModels: '在 Antigravity 对话和子代理任务中停用的模型 ID。' },
 })
 
 export function apply(ctx, config) {
   const lifetime = new AbortController()
-  const cwd = process.cwd()
-  const catalog = createAgyCatalog(ctx.subprocess, cwd)
-  const status = createAgyStatus(ctx.subprocess, cwd)
+  const status = createAgyStatus(ctx.subprocess, process.cwd())
+  const adapter = createMainAdapter(ctx, config)
   const agent = createAntigravityAgent(ctx.subprocess, ctx.attachments, config, lifetime.signal)
+  const refresh = () => {
+    adapter.refreshCatalog()
+    ctx.emit?.('llm/models-updated', 'antigravity')
+  }
   const logins = createLoginManager(ctx.subprocess, () => ({}), () => {
     status.invalidate()
-    void catalog.get(true).catch(() => {})
+    refresh()
   })
-  let unregister
+  let unregisterModel, unregisterSubagent
   const dispose = () => {
     lifetime.abort()
     status.dispose()
-    catalog.dispose()
     logins.dispose()
-    unregister?.()
-    return agent.drain()
+    unregisterSubagent?.()
+    unregisterModel?.()
+    return Promise.all([agent.drain(), adapter.dispose()])
   }
   try {
-    unregister = ctx.subagents.registerProvider(agent)
+    unregisterModel = ctx.llm.registerAdapter(['antigravity'], adapter)
+    unregisterSubagent = ctx.subagents.registerProvider(agent)
     registerAntigravityRemote(ctx, {
       ...logins,
       settingsNamespace: ctx.fiber.entry?.options.id,
-      models(refresh) { return catalog.get(refresh) },
-      async status(refresh) {
-        const value = await status.get(refresh)
-        return { ...value, catalog: catalog.source }
+      models(forceRefresh) {
+        if (forceRefresh) refresh()
+        return adapter.settingsModels()
+      },
+      async status(forceRefresh) {
+        const value = await status.get(forceRefresh)
+        return { ...value, catalog: adapter.catalogSource }
       },
     })
-    void catalog.get().catch(() => {})
+    void adapter.catalogFor().catch(() => {})
     return dispose
   } catch (error) {
     void dispose()

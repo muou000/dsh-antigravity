@@ -88,9 +88,11 @@ async function checkExtracted() {
     assert.ok(meta.title.trim() && meta.description.trim(), `Missing plugin metadata for ${locale}`)
   }
 
+  for (const module of ['main-provider.js', 'antigravity-agent.js', 'acp-client.js', 'acp-reuse.js', 'tool-bridge.js', 'usage.js']) {
+    packedFile(resolve(scriptDir, module))
+  }
   const host = await import(packedExport())
-  assert.ok(host.inject.includes('subagents'), 'Host plugin must inject the subagent runtime')
-  assert.ok(!host.inject.includes('llm'), 'Host plugin must not require the LLM runtime')
+  const { LlmRuntime } = await import('@deepseek-ai/dsh-llm')
   const { TYPERT } = await import(packedExport('/typert'))
   assert.equal(TYPERT.package, packageName)
   assert.equal(TYPERT.face, 'host')
@@ -116,6 +118,7 @@ async function checkExtracted() {
 
   const hostCtx = new Context()
   const clientCtx = new Context()
+  const llm = new LlmRuntime(hostCtx)
   const entry = { options: { id: entryId, name: packageName } }
   const model = { id: 'smoke-test-model', name: 'Packed model' }
   const resetTime = '2030-01-01T00:00:00Z'
@@ -141,6 +144,10 @@ async function checkExtracted() {
     disposeProvider = host.apply({
       fiber: { entry },
       plugin(definition) { return entry.fiber = hostCtx.plugin(definition) },
+      llm,
+      attachments: {},
+      sessions: new Map(),
+      emit: hostCtx.emit.bind(hostCtx),
       subagents: {
         registerProvider(value) {
           assert.equal(provider, undefined, 'Expected one subagent provider registration')
@@ -171,6 +178,8 @@ async function checkExtracted() {
     await entry.fiber
     hostCtx.provide('loader', { entries: () => [entry] })
     await hostCtx.extend({ baseUrl: import.meta.url }).plugin(loader)
+    assert.deepEqual(llm.listProviders().map(({ id }) => id), ['antigravity'])
+    assert.deepEqual(await llm.listModels('antigravity'), [{ provider: 'antigravity', ...model }])
     assert.equal(provider?.inheritsParentContext, false)
     assert.equal(provider.capabilities.depthLimit, true)
     await assert.rejects(provider.start({ parent: { options: { subagentDepth: 1 } }, maxDepth: 1 }), { code: 'DEPTH_LIMIT' })
@@ -220,6 +229,7 @@ async function checkExtracted() {
     await disposeProvider()
     disposeProvider = undefined
     assert.equal(provider, undefined)
+    assert.deepEqual(llm.listProviders(), [])
   } finally {
     await clientCtx.fiber.dispose()
     await disposeProvider?.()

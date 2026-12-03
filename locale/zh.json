@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Antigravity 子代理",
-    "description": "通过 Google 官方 Antigravity CLI 的 ACP 接口运行完整子代理。在设置中登录、查看共享额度、诊断 CLI 连接并启停子代理模型。在 DSH 对话中请 Antigravity 子代理处理一项独立任务。"
+    "title": "Antigravity 模型与子代理",
+    "description": "通过 Google 官方 Antigravity CLI 的 ACP 接口，在 DSH 对话中直接选择 Antigravity 模型，也可委派独立任务。设置页提供登录、共享额度、连接诊断和模型开关。"
   }
 }

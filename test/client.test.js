@@ -185,10 +185,10 @@ test('shows login, quota and model switches without per-model capacity in the An
   assert.equal(elements(tree, e => e.type === 'form').length, 0)
 })
 
-test('explains the Antigravity subagent and its model switches in both settings languages', async t => {
+test('explains the Antigravity main model and subagent in both settings languages', async t => {
   for (const [language, example, heading] of [
-    ['en', 'Use the Antigravity subagent to summarize the attached notes in three bullets.', 'Subagent models'],
-    ['zh', '用 Antigravity 子代理把附件中的笔记总结成三条要点。', '子代理模型'],
+    ['en', 'Use the Antigravity subagent to summarize the attached notes in three bullets.', 'Antigravity models'],
+    ['zh', '用 Antigravity 子代理把附件中的笔记总结成三条要点。', 'Antigravity 模型'],
   ]) {
     const { page, section, text } = await mount(t, {
       language,
@@ -201,9 +201,9 @@ test('explains the Antigravity subagent and its model switches in both settings 
     const models = await section('Models').settle()
     assert.ok(hasText(models, heading))
     assert.ok(hasText(models, text.changes))
-    assert.match(text.changes, language === 'en' ? /current Antigravity model.*first enabled model/ : /当前模型.*第一个已启用的模型/)
+    assert.match(text.changes, language === 'en' ? /ACP session default.*first enabled model/ : /默认模型.*第一个已启用的模型/)
     assert.ok(hasText(models, text.allOff))
-    assert.doesNotMatch(Object.values(text).join(' '), /model picker|模型选择器|\/image|生图：/i)
+    assert.match(text.agentTipBefore, /model picker|模型选择器/i)
   }
 })
 

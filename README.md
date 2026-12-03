@@ -1,6 +1,6 @@
-# DSH Antigravity Subagent
+# DSH Antigravity
 
-通过 Google 官方 Antigravity CLI 的 `agy acp` 在 DeepSeek Harness（DSH）中委派独立任务。Antigravity 使用自己的会话、模型和工具，在 ACP 任务结束后将最终结果交还给 DSH。
+通过 Google 官方 Antigravity CLI 的 `agy acp` 在 DeepSeek Harness（DSH）中直接对话或委派任务。
 
 - npm 包名 `@muou000/dsh-antigravity`
 - [npm 发布页](https://www.npmjs.com/package/@muou000/dsh-antigravity)
@@ -9,9 +9,12 @@
 ## 安装和使用
 
 1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。已验证 `agy 1.5.23` 和 DSH `0.2.2-rc.5`。
-2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
+2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型与子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
 3. 打开 **设置 → 内置插件 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
-4. 在任意启用了委派工具的 DSH 对话中，使用日常主模型发送「用 Antigravity 子代理检查这个项目的测试结构，并给出改进建议」。DSH 会调用 `antigravity_agent`，收到子代理的完成通知。
+4. 在 DSH 对话的模型选择器中选择 **Antigravity** 及所需模型。对话可使用当前 DSH 会话提供的 MCP 工具和允许加载的 Skill。
+5. 需要单独委派任务时，可以让 DSH 调用 `antigravity_agent`，例如「用 Antigravity 子代理检查这个项目的测试结构」。
+
+模型请求由官方 `agy acp` 处理。插件通过本机 MCP 桥把工具请求交回 DSH。DSH 按当前会话的工具范围和权限执行，下一步把结果交回模型。模型可用性由 ACP 会话和账号权限决定。
 
 子代理接收一条独立任务描述，使用父会话当前工作目录，按照 Antigravity 自己的权限规则执行任务。插件请求 Antigravity 的终端沙箱，拒绝普通任务中需要额外授权的 ACP 请求。沙箱的可用性和实际边界由 Antigravity CLI 与操作系统决定。[Google 沙箱文档](https://antigravity.google/docs/sandbox/)
 
@@ -19,12 +22,12 @@
 
 - **连接诊断**显示 `agy` 是否可用、CLI 版本和模型目录来源。目录优先使用 ACP 会话宣布的模型，回退列表仅用于管理显示，运行时仍检查 ACP 实际给出的模型。
 - **共享额度**读取本机 `agy usage --json`，展示 CLI 返回的 5 小时和每周额度、重置时间以及查询时间。额度刷新是独立操作。
-- **模型列表**显示模型名称、ID 和启停开关。子代理优先使用 CLI 当前模型。当前模型已关闭时，使用 ACP 目录中首个启用的模型。思考档位遵循 ACP 会话的默认值。
+- **模型列表**显示模型名称、ID 和启停开关。子代理优先使用其 ACP 会话的默认模型。该模型已关闭时，使用 ACP 目录中首个启用的模型。子代理的思考档位遵循 ACP 会话的默认值。
 
 ## 图片
 
 例如在 DSH 对话中请求「使用 Antigravity 子代理生成一张猫咪图片。给子代理的完整任务是：`生图：一只坐在窗边的橘猫。`」。子代理也可以接收 `/image a ginger cat by a window`。明确的生图任务使用隔离临时工作目录运行官方生图 Agent，生成结果保存为 DSH 附件。实际能力和额度取决于当前 CLI 和账号。
 
-## 从 1.x 升级
+## 从 2.0.0 升级
 
-`2.0.0` 将 Antigravity 的入口改为 `antigravity_agent` 委派工具。原来选择 Antigravity 为主模型的会话需要切换到一个可用的 DSH 主模型，再发出委派任务。原有模型开关和 CLI 登陆状态可继续使用。
+更新后，现有会话可继续通过原生模型选择器使用 Antigravity。已保存的模型开关、CLI 登录和 `antigravity_agent` 委派工具都可继续使用。

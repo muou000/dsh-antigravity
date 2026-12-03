@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Antigravity subagent",
-    "description": "Runs the Google Antigravity agent through the official CLI's ACP interface. Sign in, view shared quotas, check the CLI connection, and enable subagent models in Settings. Ask for Antigravity in a DSH chat to delegate a self-contained task."
+    "title": "Antigravity models and subagent",
+    "description": "Choose Antigravity in a DSH conversation or delegate a separate task through the official Google Antigravity CLI's ACP interface. Sign in, see shared quotas and connection diagnostics, and manage available models in Settings."
   }
 }

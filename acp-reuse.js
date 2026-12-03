@@ -1,0 +1,106 @@
+import { createHash, randomUUID } from 'node:crypto'
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+// Keep only digests in idle sessions. DSH can rewrite old messages under the
+// same ids (compaction, instructions, image offload), so ids alone cannot match.
+function historyDigest(messages, end) {
+  const hash = createHash('sha256')
+  for (let i = 0; i < end; i++) {
+    const { id, role, content, toolCallId, isError } = messages[i]
+    hash.update(JSON.stringify([id, role, content, toolCallId, isError])).update('\n')
+  }
+  return hash.digest('hex')
+}
+
+export function conversationRoute(options, cwd, model) {
+  return digest([cwd, options.provider, options.model, model, options.reasoningEffort,
+    options.system, options.tools ?? [], options.temperature, options.maxTokens, options.stop])
+}
+
+export function checkpoint(messages, answer) {
+  return { count: messages.length, prefix: historyDigest(messages, messages.length), answer: digest(answer), receipt: randomUUID() }
+}
+
+export function continuationStart(prior, options) {
+  if (!prior) return 0
+  const { messages } = options
+  const assistant = messages[prior.count]
+  if (assistant?.role !== 'assistant' || assistant.source?.provider !== options.provider || assistant.source.model !== options.model ||
+      assistant.source.replayState?.response?.antigravityTurn !== prior.receipt || digest(assistant.content) !== prior.answer) return 0
+  const start = prior.count + 1
+  if (start >= messages.length || !messages.slice(start).every(message => message.role === 'user')) return 0
+  return historyDigest(messages, prior.count) === prior.prefix ? start : 0
+}
+
+// Only settled transports can move into the idle map. Overlapping calls get
+// separate processes; an older call cannot install its cursor over a newer one.
+export class ConversationPool {
+  idle = new Map()
+  active = new Set()
+  closing = new Set()
+  disposed = false
+
+  constructor(close, { idleMs = 5 * 60_000, limit = 4 } = {}) {
+    this.close = close
+    this.idleMs = idleMs
+    this.limit = limit
+  }
+
+  begin(key, route, options) {
+    if (this.disposed) throw new Error('Antigravity adapter is closed')
+    let resource, start = 0
+    if (key) {
+      for (const active of this.active) if (active.key === key) active.retain = false
+      const prior = this.take(key)
+      if (prior) {
+        if (prior.route === route && !prior.resource.dirty && !prior.resource.client.disconnected) {
+          start = continuationStart(prior.cursor, options)
+        }
+        if (start) resource = prior.resource
+        else this.retire(prior.resource)
+      }
+    }
+    const call = { key, route, start, retain: Boolean(key), resource: resource ?? { controller: new AbortController() } }
+    this.active.add(call)
+    return call
+  }
+
+  take(key) {
+    const idle = this.idle.get(key)
+    if (idle) {
+      clearTimeout(idle.timer)
+      this.idle.delete(key)
+    }
+    return idle
+  }
+
+  retire(resource) {
+    const done = this.close(resource)
+    this.closing.add(done)
+    void done.then(() => this.closing.delete(done), () => this.closing.delete(done))
+    return done
+  }
+
+  end(call, cursor) {
+    this.active.delete(call)
+    const { key, route, retain, resource } = call
+    if (!cursor || !retain || resource.controller.signal.aborted || resource.dirty || resource.client?.disconnected) return this.retire(resource)
+    if (this.idle.size >= this.limit) this.retire(this.take(this.idle.keys().next().value).resource)
+    const timer = setTimeout(() => this.retire(this.take(key).resource), this.idleMs)
+    timer.unref()
+    this.idle.set(key, { route, resource, cursor, timer })
+  }
+
+  clear() {
+    for (const key of this.idle.keys()) this.retire(this.take(key).resource)
+    for (const call of this.active) call.retain = false
+  }
+
+  dispose() {
+    this.disposed = true
+    this.clear()
+    for (const call of this.active) call.resource.controller.abort()
+    return Promise.allSettled(this.closing)
+  }
+}

@@ -1,0 +1,166 @@
+import { randomBytes, randomInt } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+const MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26']
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const reply = (res, status, body) => {
+  res.writeHead(status, body === undefined ? {} : { 'Content-Type': 'application/json' })
+  res.end(body === undefined ? undefined : JSON.stringify(body))
+}
+const rpcError = (res, id, code, message) => reply(res, 200, { jsonrpc: '2.0', id, error: { code, message } })
+
+async function readMessage(req, res) {
+  let bytes = 0
+  const chunks = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    bytes += chunk.length
+    if (bytes > MAX_BODY_BYTES) {
+      res.setHeader('Connection', 'close')
+      reply(res, 413)
+      req.resume()
+      return
+    }
+    chunks.push(chunk)
+  }
+  try { return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')) }
+  catch { reply(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
+}
+
+const MIN_BATCH_CALLS = 2
+const MAX_BATCH_CALLS = 8
+
+function batchDeclaration(name, toolNames) {
+  return {
+    name,
+    description: 'Submit independent DSH calls together. Use each listed tool’s unqualified name and its own arguments schema. Wait for results before submitting dependent calls.',
+    inputSchema: {
+      type: 'object', required: ['calls'], additionalProperties: false,
+      properties: {
+        calls: {
+          type: 'array', minItems: MIN_BATCH_CALLS, maxItems: MAX_BATCH_CALLS,
+          items: {
+            type: 'object', required: ['name', 'arguments'], additionalProperties: false,
+            properties: { name: { type: 'string', enum: [...toolNames] }, arguments: { type: 'object' } },
+          },
+        },
+      },
+    },
+  }
+}
+
+/** Hand one MCP invocation's native DSH calls back to the provider as a batch. */
+export async function openToolBridge(tools, onCalls) {
+  const declarations = tools.map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters }))
+  const names = new Set(declarations.map(tool => tool.name))
+  let batchName
+  if (names.size) {
+    batchName = 'dsh_batch'
+    for (let suffix = 2; names.has(batchName); suffix++) batchName = `dsh_batch_${suffix}`
+    declarations.push(batchDeclaration(batchName, names))
+  }
+  const serverName = `dsh${randomBytes(4).toString('hex')}`
+  const authorization = `Bearer ${randomBytes(32).toString('base64url')}`
+  let handoff
+  let accepted = false
+  let listed = false
+  let closing
+  let url
+
+  async function handle(req, res) {
+    if (req.url !== '/mcp') return reply(res, 404)
+    if (req.headers.host !== url.host || (req.headers.origin !== undefined && req.headers.origin !== url.origin)) {
+      return reply(res, 403)
+    }
+    if (req.headers.authorization !== authorization) return reply(res, 401)
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST')
+      return reply(res, 405)
+    }
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return reply(res, 415)
+    const activeHandoff = handoff
+    const message = await readMessage(req, res)
+    if (res.writableEnded || res.destroyed) return
+    if (!isObject(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+      return rpcError(res, null, -32600, 'Invalid request')
+    }
+    const { id, method, params } = message
+    // MCP notifications have no reply body and must never trigger tool dispatch.
+    if (id === undefined) return reply(res, 202)
+    if (typeof id !== 'string' && !Number.isSafeInteger(id)) return rpcError(res, null, -32600, 'Invalid request ID')
+    const result = value => reply(res, 200, { jsonrpc: '2.0', id, result: value })
+    switch (method) {
+      case 'initialize':
+        return result({
+          protocolVersion: MCP_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : MCP_VERSIONS[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: serverName, version: '1' },
+        })
+      case 'ping': return result({})
+      case 'tools/list':
+        listed = true
+        return result({ tools: declarations })
+      case 'tools/call': {
+        if (!activeHandoff || activeHandoff !== handoff || accepted || closing) return rpcError(res, id, -32000, 'Tool handoff unavailable')
+        if (!isObject(params) || typeof params.name !== 'string') return rpcError(res, id, -32602, 'Unknown tool')
+        const args = params.arguments === undefined ? {} : params.arguments
+        if (!isObject(args)) return rpcError(res, id, -32602, 'Expected an arguments object')
+        let calls
+        if (params.name === batchName) {
+          calls = args.calls
+          if (Object.keys(args).length !== 1 || !Array.isArray(calls) || calls.length < MIN_BATCH_CALLS || calls.length > MAX_BATCH_CALLS) {
+            return rpcError(res, id, -32602, `Expected calls with ${MIN_BATCH_CALLS} to ${MAX_BATCH_CALLS} items`)
+          }
+          if (calls.some(call => !isObject(call) || Object.keys(call).length !== 2 || !names.has(call.name) || !isObject(call.arguments))) {
+            return rpcError(res, id, -32602, 'Each call requires a listed DSH tool name and an arguments object')
+          }
+        } else {
+          if (!names.has(params.name)) return rpcError(res, id, -32602, 'Unknown tool')
+          calls = [{ name: params.name, arguments: args }]
+        }
+        const batch = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
+        accepted = true
+        await activeHandoff(batch)
+        // DSH runs the native calls and supplies their results on the next model step.
+        // Leave this request pending until the provider closes the transport.
+        return
+      }
+      default: return rpcError(res, id, -32601, 'Method not found')
+    }
+  }
+
+  const listener = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+    handle(req, res).catch(() => {
+      if (!res.destroyed && !res.headersSent) reply(res, 500)
+    })
+  })
+  listener.maxConnections = 64
+  // Some hosts allocate low ephemeral ports that Fetch blocks. Bind directly
+  // in the IANA dynamic range so the advertised URL works for HTTP MCP clients.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      listener.listen(randomInt(49152, 65536), '127.0.0.1')
+      await once(listener, 'listening')
+      break
+    } catch (error) {
+      if (attempt >= 8 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error
+    }
+  }
+  url = new URL(`http://127.0.0.1:${listener.address().port}/mcp`)
+  return {
+    server: { type: 'http', name: serverName, url: url.href, headers: [{ name: 'Authorization', value: authorization }] },
+    batchName,
+    get listed() { return listed },
+    arm(callback = onCalls) { handoff = callback },
+    disarm() { handoff = undefined },
+    close() {
+      if (!closing) {
+        closing = new Promise(resolve => listener.close(resolve))
+        listener.closeAllConnections()
+      }
+      return closing
+    },
+  }
+}
