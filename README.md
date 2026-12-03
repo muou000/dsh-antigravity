@@ -50,13 +50,30 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 
 也可输入 `/image a red circle on white` 或 `/生图 白底红圆`。每次原生生图只使用当前消息的文字描述，请把主体、风格等要求写在同一条消息里。询问生图用法、编写提示词或按上一张图修改等请求会留在普通对话。生成成功后，点击图片可放大，重新打开会话仍可查看。生图使用当前 Antigravity 账号的额度，需要本机 `agy` 和账号支持原生生图。
 
-如果只收到错误提示，请先检查登录状态、可用额度和所选模型。若提示 `session/prompt` 超时，可在 Antigravity 设置中调高请求超时时间后重试。
+如果只收到错误提示，请先检查登录状态、可用额度和所选模型。ACP 请求超时为 180 秒。生图请求超时后可能已经消耗额度，请确认结果后再重试。
+
+## 模型参数
+
+插件为已知模型提供只读上下文容量，首次请求即可用于 DSH 的上下文估算。下表的容量来自 `agy acp` 1.5.23 在选定模型后的 `usage_update.size`，同一模型的各思考级别共用容量。
+
+| 模型 | 上下文窗口（token） | 参考最大输出（token） | ACP 支持的思考级别 |
+| --- | ---: | ---: | --- |
+| Gemini 4 Neon | 1,048,576 | 262,144 | Low / Medium / High / Extra |
+| Gemini 4 Carbon | 1,048,576 | 262,144 | Low / Medium / High |
+| Gemini 4 Hydrogen | 1,048,576 | 262,144 | Low / Medium / High / Extra |
+| Orchestrator（Neon、Carbon、Argon） | 1,048,576 | 262,144 | 由 Orchestrator 管理 |
+| Claude Opus 5.5 | 1,000,000 | 128,000 | Low / Medium / High |
+| Claude Sonnet 5.5 | 1,000,000 | 128,000 | Low / Medium / High |
+
+Gemini 和 Claude 的输出参考值来自 [oh-my-pi 的 Antigravity CLI 目录（agy 1.5.12）](https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/catalog/src/compat/rules/providers/antigravity-cli.kdl)以及 Anthropic 的 [Claude Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/overview)和 [Claude Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview)规格。Orchestrator 的输出参考值由插件预设。ACP 的实际输出上限由 `agy` 管理。可用模型和默认思考级别以当前 ACP 会话为准。模型和思考级别仍在对话中选择。
+
+新模型的上下文窗口根据 ACP 上报的容量自动识别，未收到上报时显示「上限未知」。已有的工作目录、备用模型、容量、认证方式和超时覆盖项会被忽略。插件设置只保存模型启停状态。
 
 ## 会话用量与上下文
 
 在 Antigravity 会话输入框附近可以查看用量覆盖、缓存命中率和上下文。用量覆盖按已结束的请求计数。例如 `1/5` 表示五次请求中有一次返回了可用的 token 统计。缓存明细不全时显示「未知」及覆盖数；明细完整时，命中率按缓存读 token 占全部输入 token 的比例计算。历史会话也可使用已有记录计算覆盖。
 
-「预计上下文」来自 DSH 最近一次请求的输入用量及之后消息的估算变化。ACP 报告的 `used/size` 是单次上下文采样，单独处理。插件按精确模型 ID 记住当前模型目录内观测到的窗口上限，供后续请求使用。若需要在首次请求前指定容量，可在 **设置 → 内置插件 → Antigravity → 可用模型** 中填写该模型支持的输入和输出 token 总容量，点击「保存上限」。手动值优先，清空并保存可恢复自动获取。缺少可信上限时显示「上限未知」。
+「预计上下文」来自 DSH 最近一次请求的输入用量及之后消息的估算变化。ACP 报告的 `used/size` 是单次上下文采样，单独处理。设置页以只读方式显示已有的容量与输出参考值。
 
 ## 功能介绍
 
@@ -64,7 +81,8 @@ dsh plugin --profile <profile> add @muou000/dsh-antigravity
 - 模型 ID、名称和顺序由 ACP 提供。首次加载目录时，插件同时读取当前模型的 `thought_level`。选择其他模型时才读取并缓存该模型的推理级别；若这次读取失败，仍可使用基础目录和已确认的图片能力，下次选择时会重试。
 - 支持文本、思考内容和附件输入。图片按模型请求目标读取 DSH 附件服务中的规范字节，并以 ACP image block 发送；只有 ACP server 宣告 image prompt capability 时才公布图片输入能力。
 - 文件附件以 ACP `resource_link` 传递，指向 DSH 提供的只读本机副本；`agy acp` 必须能访问该路径。插件传递的是文件引用，不会把文件字节内联到 ACP prompt。
-- 支持中断生成和 token 用量上报。插件加载、登录成功或点击「刷新模型」时获取模型目录。修改工作目录、认证方式或超时设置后，下次查询会自动重新获取目录。切换模型开关不需要重新发现目录。
+- 普通对话将 DSH 当前会话的工作区同时传给 `agy acp` 进程与 ACP 会话。目录发现、登录和没有工作区的请求使用 Host 工作目录。专用生图 Agent 使用隔离的临时目录。
+- 支持中断生成和 token 用量上报。插件加载、登录成功或点击「刷新模型」时获取模型目录。切换模型开关不需要重新发现目录。ACP 请求默认超时 180 秒，关闭会话最多等待 10 秒，关闭进程的宽限期为 5 秒。
 - ACP 目录不可用时回退到 `agy models`，保留原生模型 ID 和已经确认的图片能力。两种方式都失败时，一秒后的下次查询会重新尝试，也可以点击「刷新模型」立即重试。
 - 支持 DSH 原生工具。插件通过本机临时 MCP 服务向 `agy` 提供当前步骤可用的工具。模型可以直接调用一个工具，也可以用 `dsh_batch` 一次提交 2–8 个相互独立的调用。DSH 按当前会话的权限和并发策略逐项执行，在下一步按调用顺序把每项结果或错误交给模型。
 

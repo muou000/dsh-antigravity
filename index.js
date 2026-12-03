@@ -19,6 +19,7 @@ import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import {
   findModelOption,
   findReasoningOption,
+  knownModelLimits,
   modelFromOption,
   optionValues,
   reasoningInfo,
@@ -27,7 +28,7 @@ import {
 } from './model-catalog.js'
 
 export const name = 'llm-antigravity'
-export const inject = ['llm', 'subprocess', 'attachments']
+export const inject = ['llm', 'subprocess', 'attachments', 'sessions']
 
 const PLUGIN_VERSION = manifest.version
 const PROVIDER = 'antigravity'
@@ -35,76 +36,16 @@ const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_PROTOCOL_VERSION = 1
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
 const MAX_DIAGNOSTIC_CHARS = 2048
-const DEFAULT_CONFIG = Object.freeze({
-  cwd: '',
-  model: DEFAULT_MODEL,
-  authMethod: '',
-  requestTimeoutMs: 180000,
-  shutdownGraceMs: 5000,
-})
+const REQUEST_TIMEOUT_MS = 180_000
+const SHUTDOWN_GRACE_MS = 5_000
+const CLOSE_TIMEOUT_MS = 10_000
 
-/** Settings exposed in DSH's generated provider form. */
 export const Config = z.object({
-  cwd: z.string().default(DEFAULT_CONFIG.cwd).volatile(),
-  model: z.string().min(1).default(DEFAULT_CONFIG.model).volatile(),
   disabledModels: z.array(z.string()).default([]).volatile(),
-  contextWindows: z.dict(z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)).default({}).volatile(),
-  authMethod: z.string().default(DEFAULT_CONFIG.authMethod).volatile(),
-  requestTimeoutMs: z.number().step(1).min(1000).max(2147483647).default(DEFAULT_CONFIG.requestTimeoutMs).volatile(),
-  shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
 }).i18n({
-  en: {
-    cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
-    model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
-    disabledModels: 'Model IDs disabled in Settings → Built-in plugins → Antigravity.',
-    contextWindows: 'Context window in tokens (input and output combined), keyed by exact model ID. Blank uses observed ACP capacity.',
-    authMethod: 'Optional ACP authenticate method ID advertised by the server. To sign in, open Settings → Built-in plugins → Antigravity.',
-    requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
-    shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
-  },
-  zh: {
-    cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
-    model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
-    disabledModels: '在「设置 → 内置插件 → Antigravity」中停用的模型 ID。',
-    contextWindows: '按精确模型 ID 设置输入与输出合计的上下文窗口（token）；留空时使用 ACP 实测容量。',
-    authMethod: '可选的 ACP authenticate 方法 ID，必须由服务端公布。请在「设置 → 内置插件 → Antigravity」中登录。',
-    requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
-    shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
-  },
+  en: { disabledModels: 'Model IDs disabled in Settings → Built-in plugins → Antigravity.' },
+  zh: { disabledModels: '在「设置 → 内置插件 → Antigravity」中停用的模型 ID。' },
 })
-
-function unwrapConfigValue(value) {
-  if (value && typeof value === 'object' && typeof value.get === 'function') {
-    try { return value.get() } catch {}
-  }
-  return value
-}
-
-function normaliseConfig(input) {
-  const raw = input && typeof input === 'object' ? input : {}
-  const positiveInteger = (value, fallback, minimum) => {
-    const number = Number(value)
-    return Number.isFinite(number) && number >= minimum ? Math.floor(number) : fallback
-  }
-  const cwd = unwrapConfigValue(raw.cwd)
-  const model = unwrapConfigValue(raw.model)
-  const disabledModels = unwrapConfigValue(raw.disabledModels)
-  const windows = unwrapConfigValue(raw.contextWindows)
-  const contextWindows = new Map(Object.entries(windows ?? {}).filter(([id, size]) =>
-    id.length > 0 && Number.isSafeInteger(size) && size > 0))
-  const authMethod = unwrapConfigValue(raw.authMethod)
-  const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
-  const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
-  return {
-    cwd: typeof cwd === 'string' ? cwd : DEFAULT_CONFIG.cwd,
-    model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : DEFAULT_CONFIG.model,
-    disabledModels: new Set(Array.isArray(disabledModels) ? disabledModels : []),
-    contextWindows,
-    authMethod: typeof authMethod === 'string' ? authMethod.trim() : DEFAULT_CONFIG.authMethod,
-    requestTimeoutMs: positiveInteger(requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 1000),
-    shutdownGraceMs: positiveInteger(shutdownGraceMs, DEFAULT_CONFIG.shutdownGraceMs, 100),
-  }
-}
 
 class AcpRpcError extends Error {
   constructor(message, code, data) {
@@ -271,12 +212,6 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
   return content
 }
 
-function resolvedCwd(config) {
-  const configured = typeof config.cwd === 'string' ? config.cwd.trim() : ''
-  const candidate = configured.length > 0 ? configured : process.cwd()
-  return isAbsolute(candidate) ? candidate : resolvePath(process.cwd(), candidate)
-}
-
 class AcpClient {
   constructor(handle, timeoutMs) {
     this.handle = handle
@@ -425,29 +360,29 @@ class AcpClient {
   }
 }
 
-async function spawnAcp(subprocess, config, signal, args = []) {
+async function spawnAcp(subprocess, cwd, signal, args = []) {
   const executable = await subprocess.resolveExecutable('agy', undefined, signal)
   const handle = subprocess.spawn({
     argv: [executable, 'acp', ...args],
-    cwd: resolvedCwd(config),
+    cwd,
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
-    graceMs: config.shutdownGraceMs,
+    graceMs: SHUTDOWN_GRACE_MS,
     signal,
   })
-  return { handle, client: new AcpClient(handle, config.requestTimeoutMs) }
+  return { handle, client: new AcpClient(handle, REQUEST_TIMEOUT_MS) }
 }
 
-async function runModels(subprocess, config) {
+async function runModels(subprocess, cwd) {
   const executable = await subprocess.resolveExecutable('agy')
   const handle = subprocess.spawn({
     argv: [executable, 'models'],
-    cwd: resolvedCwd(config),
+    cwd,
     stdio: {
       stdin: 'ignore',
       stdout: { maxBytes: 4 * 1024 * 1024 },
       stderr: { maxBytes: 256 * 1024 },
     },
-    graceMs: config.shutdownGraceMs,
+    graceMs: SHUTDOWN_GRACE_MS,
   })
   let timer
   try {
@@ -457,7 +392,7 @@ async function runModels(subprocess, config) {
         timer = setTimeout(() => {
           try { handle.terminate() } catch {}
           reject(new Error('agy models timed out'))
-        }, config.requestTimeoutMs)
+        }, REQUEST_TIMEOUT_MS)
       }),
     ])
     const output = handle.collected.stdout ? await handle.collected.stdout.readFrom(0) : { text: '' }
@@ -500,13 +435,13 @@ function modelOption(configOptions, model) {
   return optionValues(option).some(value => value.value === model) ? option : undefined
 }
 
-async function withCatalogSession(subprocess, config, inspect, onCapabilities) {
+async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
   let client
   let sessionId
   let closeSupported = false
   let updatedConfigOptions
   try {
-    const spawned = await spawnAcp(subprocess, config)
+    const spawned = await spawnAcp(subprocess, cwd)
     client = spawned.client
     client.updateHandler = params => {
       if (sessionId && params?.sessionId !== sessionId) return
@@ -533,23 +468,9 @@ async function withCatalogSession(subprocess, config, inspect, onCapabilities) {
     }
     const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
     onCapabilities?.(promptCapabilities?.image === true)
-    const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
-    if (config.authMethod) {
-      const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
-      if (!advertised.includes(config.authMethod)) {
-        const suffix = advertised.length > 0 ? ` Available methods: ${advertised.join(', ')}.` : ''
-        throw new LlmError(`Antigravity ACP does not advertise authentication method ${config.authMethod}.${suffix}`, 'AUTH')
-      }
-      try {
-        await client.request('authenticate', { methodId: config.authMethod })
-      } catch (error) {
-        throw new LlmError(`Antigravity authentication failed for ${config.authMethod}: ${String(error?.message ?? error)}`, 'AUTH')
-      }
-    }
-
     let created
     try {
-      created = await client.request('session/new', { cwd: resolvedCwd(config), mcpServers: [] })
+      created = await client.request('session/new', { cwd, mcpServers: [] })
     } catch (error) {
       if (/authentication required/i.test(String(error?.message ?? error))) {
         throw new LlmError('Antigravity requires authentication before ACP can expose its model catalog', 'AUTH')
@@ -580,18 +501,18 @@ async function withCatalogSession(subprocess, config, inspect, onCapabilities) {
     return await inspect({ models, currentId, initialOptions, optionsFor })
   } finally {
     if (client && sessionId && closeSupported) {
-      try { await client.request('session/close', { sessionId }, Math.min(config.requestTimeoutMs, 10000)) } catch {}
+      try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
     }
     if (client) {
-      try { await client.stop(config.shutdownGraceMs) } catch {}
+      try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
     }
   }
 }
 
-async function discoverModels(subprocess, config) {
+async function discoverModels(subprocess, cwd) {
   let supportsImages
   try {
-    const catalog = await withCatalogSession(subprocess, config, ({ models, currentId, initialOptions }) => ({
+    const catalog = await withCatalogSession(subprocess, cwd, ({ models, currentId, initialOptions }) => ({
       models: models.map(model => modelFromOption(model, model.value === currentId ? initialOptions : undefined)),
       defaultModelId: models.some(model => model.value === currentId) ? currentId : undefined,
       reasoningProbes: new Map(),
@@ -599,7 +520,7 @@ async function discoverModels(subprocess, config) {
     return { ...catalog, supportsImages }
   } catch (acpError) {
     try {
-      return { models: await runModels(subprocess, config), supportsImages }
+      return { models: await runModels(subprocess, cwd), supportsImages }
     } catch (cliError) {
       throw new LlmError(
         `Unable to discover Antigravity models from ACP (${String(acpError?.message ?? acpError)}) or agy models (${String(cliError?.message ?? cliError)})`,
@@ -613,11 +534,11 @@ function modelModalities(supportsImages) {
   return supportsImages === undefined ? {} : { inputModalities: supportsImages ? ['text', 'image'] : ['text'] }
 }
 
-function reasoningFor(subprocess, config, catalog, model) {
+function reasoningFor(subprocess, cwd, catalog, model) {
   if (!model || !catalog.reasoningProbes || model.id === catalog.defaultModelId) return model?.reasoning
   const probes = catalog.reasoningProbes
   if (!probes.has(model.id)) {
-    const probe = withCatalogSession(subprocess, config, async ({ optionsFor }) => reasoningInfo(await optionsFor(model.id)))
+    const probe = withCatalogSession(subprocess, cwd, async ({ optionsFor }) => reasoningInfo(await optionsFor(model.id)))
       .then(reasoning => {
         if (reasoning) model.reasoning = reasoning
         return reasoning
@@ -689,10 +610,11 @@ async function waitForCatalog(catalog, signal) {
 const CATALOG_RETRY_DELAY_MS = 1000
 
 class AntigravityAdapter extends LlmAdapter {
-  constructor(subprocess, attachments, config) {
+  constructor(subprocess, attachments, sessions, config) {
     super()
     this.subprocess = subprocess
     this.attachments = attachments
+    this.sessions = sessions
     this.config = config
     this.refreshCatalog()
   }
@@ -702,13 +624,12 @@ class AntigravityAdapter extends LlmAdapter {
     this.catalogFor()
   }
 
-  catalogFor(config = this.currentConfig()) {
-    const key = JSON.stringify([resolvedCwd(config), config.authMethod, config.requestTimeoutMs, config.shutdownGraceMs])
+  catalogFor(cwd = process.cwd()) {
     const cached = this.catalog
-    if (cached?.key === key && performance.now() < cached.retryAt) return cached.promise
+    if (cached?.cwd === cwd && performance.now() < cached.retryAt) return cached.promise
 
-    const promise = discoverModels(this.subprocess, config)
-    const entry = { key, promise, retryAt: Infinity }
+    const promise = discoverModels(this.subprocess, cwd)
+    const entry = { cwd, promise, retryAt: Infinity }
     this.catalog = entry
     // Discovery starts eagerly. A late rejection may only expire its own entry.
     void promise.catch(() => { entry.retryAt = performance.now() + CATALOG_RETRY_DELAY_MS })
@@ -716,12 +637,24 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async settingsModels() {
-    const { models } = await this.catalogFor()
-    return models.map(({ id, name }) => ({ id, name }))
+    const state = await this.catalogFor()
+    return state.models.map(({ id, name }) => {
+      const limits = knownModelLimits(id)
+      if (limits) return { id, name, ...limits }
+      const contextWindow = state.contextWindows?.get(id)
+      return { id, name, ...(contextWindow ? { contextWindow } : {}) }
+    })
   }
 
-  currentConfig() {
-    return normaliseConfig(this.config)
+  disabledModelIds() {
+    const setting = this.config?.disabledModels
+    const ids = typeof setting?.get === 'function' ? setting.get() : setting
+    return new Set(Array.isArray(ids) ? ids : [])
+  }
+
+  workspaceFor(sessionId) {
+    const cwd = sessionId ? this.sessions?.get(sessionId)?.header.cwd : undefined
+    return cwd ?? process.cwd()
   }
 
   providerInfo(provider) {
@@ -729,44 +662,44 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   observeContextWindow(state, modelId, size) {
-    if (!modelId || !Number.isSafeInteger(size) || size <= 0) return
+    if (!modelId || knownModelLimits(modelId) || !Number.isSafeInteger(size) || size <= 0) return
     // Keep samples on the catalog that opened the request. A late update from
-    // a previous account or working directory cannot repopulate a refreshed catalog.
+    // a previous account cannot repopulate a refreshed catalog.
     state.contextWindows ??= new Map()
     state.contextWindows.set(modelId, size)
   }
 
-  modelContext(config, state, modelId) {
-    const contextWindow = config.contextWindows.get(modelId) ?? state.contextWindows?.get(modelId)
+  modelContext(state, modelId) {
+    const contextWindow = knownModelLimits(modelId)?.contextWindow ?? state.contextWindows?.get(modelId)
     return contextWindow ? { context: { contextWindow } } : {}
   }
 
   async listModels(provider) {
     const { models, supportsImages } = await this.catalogFor()
-    const { disabledModels } = this.currentConfig()
+    const disabledModels = this.disabledModelIds()
     return models.filter(model => !disabledModels.has(model.id))
       .map(model => ({ provider, ...model, ...modelModalities(supportsImages) }))
   }
 
-  async resolveModel(provider, model, signal, config = this.currentConfig(), catalog = this.catalogFor(config)) {
+  async resolveModel(provider, model, signal, cwd = process.cwd(), catalog = this.catalogFor(cwd)) {
     const state = await waitForCatalog(catalog, signal)
     const selected = this.routeModel(model, state)
-    const reasoning = await waitForCatalog(reasoningFor(this.subprocess, config, state, selected), signal)
+    const reasoning = await waitForCatalog(reasoningFor(this.subprocess, cwd, state, selected), signal)
     return {
       provider,
       id: model,
       name: selected?.name ?? model,
-      ...this.modelContext(config, state, selected?.id ?? (model !== DEFAULT_MODEL ? model : undefined)),
+      ...this.modelContext(state, selected?.id ?? (model !== DEFAULT_MODEL ? model : undefined)),
       ...modelModalities(state.supportsImages),
       ...(reasoning ? { reasoning } : {}),
     }
   }
 
   async prepareCall(provider, model, signal) {
-    const config = this.currentConfig()
-    const catalog = this.catalogFor(config)
-    const metadata = await this.resolveModel(provider, model, signal, config, catalog)
-    return { model: metadata, stream: options => this.stream(options, config, catalog) }
+    const cwd = process.cwd()
+    const catalog = this.catalogFor(cwd)
+    const metadata = await this.resolveModel(provider, model, signal, cwd, catalog)
+    return { model: metadata, stream: options => this.stream(options, catalog) }
   }
 
   routeModel(model, { models, defaultModelId }) {
@@ -777,14 +710,14 @@ class AntigravityAdapter extends LlmAdapter {
       DEFAULT_MODEL,
       defaultModelId,
     )
-    const { disabledModels } = this.currentConfig()
+    const disabledModels = this.disabledModelIds()
     if (disabledModels.has(model) || disabledModels.has(info?.id)) {
-      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Models.`, 'MODEL_DISABLED')
+      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Built-in plugins → Antigravity.`, 'MODEL_DISABLED')
     }
     return info
   }
 
-  async *stream(options, config = this.currentConfig(), catalog) {
+  async *stream(options, catalog) {
     if (options.signal?.aborted) {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
@@ -801,14 +734,14 @@ class AntigravityAdapter extends LlmAdapter {
     let nativeImages
     try {
       const description = imageRequest(options)
-      const state = await waitForCatalog(catalog ?? this.catalogFor(config), options.signal)
-      const model = options.model || config.model
+      const state = await waitForCatalog(catalog ?? this.catalogFor(), options.signal)
+      const model = options.model || DEFAULT_MODEL
       const catalogModel = this.routeModel(model, state)
       options.signal?.throwIfAborted()
       if (description) imageCwd = await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-image-'))
-      const callConfig = imageCwd ? { ...config, cwd: imageCwd } : config
+      const cwd = imageCwd ?? this.workspaceFor(options.sessionId)
       const imageArgs = description ? ['--agent', 'image-generator', '--include-default-customizations=false'] : []
-      const spawned = await spawnAcp(this.subprocess, callConfig, options.signal, imageArgs)
+      const spawned = await spawnAcp(this.subprocess, cwd, options.signal, imageArgs)
       client = spawned.client
       const updates = new AsyncQueue()
       const readUsage = createUsageReader()
@@ -853,19 +786,6 @@ class AntigravityAdapter extends LlmAdapter {
       }
       const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
       const supportsImages = promptCapabilities?.image === true
-      const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
-      if (config.authMethod) {
-        const advertised = authMethods.map(method => String(method?.id ?? '')).filter(Boolean)
-        if (!advertised.includes(config.authMethod)) {
-          const suffix = advertised.length > 0 ? ` Available methods: ${advertised.join(', ')}.` : ''
-          throw new LlmError(`Antigravity ACP does not advertise authentication method ${config.authMethod}.${suffix}`, 'AUTH')
-        }
-        try {
-          await client.request('authenticate', { methodId: config.authMethod })
-        } catch (error) {
-          throw new LlmError(`Antigravity authentication failed for ${config.authMethod}: ${String(error?.message ?? error)}`, 'AUTH')
-        }
-      }
 
       if (!description && options.tools?.length) {
         bridge = await openToolBridge(options.tools, calls => updates.push({ kind: 'tool', calls }))
@@ -873,17 +793,12 @@ class AntigravityAdapter extends LlmAdapter {
       let created
       try {
         created = await client.request('session/new', {
-          cwd: resolvedCwd(callConfig), mcpServers: bridge ? [bridge.server] : [],
+          cwd, mcpServers: bridge ? [bridge.server] : [],
         })
       } catch (error) {
         if (/authentication required/i.test(String(error?.message ?? error))) {
-          const advertised = authMethods
-            .map(method => String(method?.id ?? ''))
-            .filter(Boolean)
-            .join(', ')
-          const suffix = advertised.length > 0 ? ` Available methods: ${advertised}.` : ''
           throw new LlmError(
-            `Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry. Set authMethod only if the ACP server requires an explicit method; it must match an advertised id.${suffix}`,
+            'Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry.',
             'AUTH',
           )
         }
@@ -1110,10 +1025,10 @@ class AntigravityAdapter extends LlmAdapter {
       if (options.signal && abortHandler) options.signal.removeEventListener('abort', abortHandler)
       if (bridge) await bridge.close()
       if (client && sessionId && closeSupported) {
-        try { await client.request('session/close', { sessionId }, Math.min(config.requestTimeoutMs, 10000)) } catch {}
+        try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
       }
       if (client) {
-        try { await client.stop(config.shutdownGraceMs) } catch {}
+        try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
       }
       if (imageCwd) await rm(imageCwd, { recursive: true, force: true })
     }
@@ -1121,12 +1036,12 @@ class AntigravityAdapter extends LlmAdapter {
 }
 
 export function apply(ctx, config) {
-  const adapter = new AntigravityAdapter(ctx.subprocess, ctx.attachments, config)
+  const adapter = new AntigravityAdapter(ctx.subprocess, ctx.attachments, ctx.sessions, config)
   const refresh = () => {
     adapter.refreshCatalog()
     ctx.emit('llm/models-updated', PROVIDER)
   }
-  const logins = createLoginManager(ctx.subprocess, () => adapter.currentConfig(), refresh)
+  const logins = createLoginManager(ctx.subprocess, () => ({}), refresh)
   const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
   let disposeProviders
   try {

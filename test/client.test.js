@@ -14,10 +14,7 @@ const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 const provider = { provider: 'antigravity', settingsNs: 'custom-antigravity-entry', settingsPath: [] }
 const ok = value => ({ ok: true, value })
 const fail = code => ({ ok: false, error: { code } })
-const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: {
-  cwd: '', model: 'gemini-4-neon-high', authMethod: '',
-  requestTimeoutMs: 180000, shutdownGraceMs: 5000, disabledModels,
-} })
+const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: { disabledModels } })
 const settingsView = (revision, disabled) => ok({ writable: true, namespaces: [view(revision, disabled)] })
 const catalog = [{ id: 'a', name: 'Model A' }, { id: 'b', name: 'Model B' }]
 const authUrl = 'https://accounts.google.com/o/oauth2/auth?state=test'
@@ -139,6 +136,7 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
   const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
   return { events, inject: plugin.inject, dynamicInject, text: dictionary,
+    sections: () => elements(parent.render(), e => typeof e.type === 'function').map(e => e.type.name),
     telemetry(stats, pressure, lang = 'en') {
       assert.equal(telemetryEntry.options.id, 'antigravity-telemetry')
       const values = { antigravityTelemetry: stats, contextPressure: pressure }
@@ -151,209 +149,71 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
   } }
 }
 
-test('renders and saves Antigravity runtime settings in its standalone tab using the Host namespace', async t => {
-  let revision = 1
-  const writes = []
-  const settings = {
-    describe: async () => settingsView(revision, []),
-    mutate: async (_namespace, operations, expectedRevision) => {
-      assert.equal(_namespace, provider.settingsNs)
-      writes.push({ operations, expectedRevision })
-      revision += 1
-      return ok(view(revision, []))
+test('shows only login, model switches, refresh, and read-only catalog limits in the Antigravity tab', async t => {
+  const legacy = {
+    executable: 'legacy-agy', cwd: 'legacy-workspace', model: 'legacy-model', authMethod: 'legacy-auth',
+    requestTimeoutMs: 123456, shutdownGraceMs: 1234, contextWindows: { a: 123, c: 456, 'legacy-override-only': 789 },
+  }
+  const modelsWithLimits = [
+    { ...catalog[0], contextWindow: 262144, maxOutputTokens: 8192 },
+    { ...catalog[1], contextWindow: 1048576 },
+    { id: 'c', name: 'Model C', maxOutputTokens: 65536 },
+  ]
+  const snapshot = view(1, ['retired'])
+  Object.assign(snapshot.value, legacy)
+  const { sections, section, text } = await mount(t, {
+    api: { models: async () => ok(modelsWithLimits) },
+    settings: {
+      describe: async () => ok({ writable: true, namespaces: [snapshot] }),
+      mutate: async () => assert.fail('rendering models should not write settings'),
     },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  let tree = await editor.settle()
-  assert.equal(elements(tree, e => e.props.name === 'executable').length, 0)
-  for (const name of ['cwd', 'model', 'authMethod', 'requestTimeoutMs', 'shutdownGraceMs']) {
-    one(tree, element => element.type === 'input' && element.props.name === name)
-  }
-  for (const [name, value] of Object.entries({
-    cwd: 'C:\\workspace', model: 'gemini-4-neon-low',
-    authMethod: 'oauth', requestTimeoutMs: '60000', shutdownGraceMs: '2000',
-  })) {
-    one(tree, element => element.type === 'input' && element.props.name === name).props.onChange({ target: { value } })
-  }
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.equal(writes.length, 1)
-  assert.equal(writes[0].expectedRevision, 1)
-  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].operations)), [
-    { op: 'set', path: ['cwd'], value: 'C:\\workspace' },
-    { op: 'set', path: ['model'], value: 'gemini-4-neon-low' },
-    { op: 'set', path: ['authMethod'], value: 'oauth' },
-    { op: 'set', path: ['requestTimeoutMs'], value: 60000 },
-    { op: 'set', path: ['shutdownGraceMs'], value: 2000 },
+  })
+  assert.deepEqual(sections(), ['Login', 'Models'])
+  button(section('Login').render(), text.login)
+  const tree = await section('Models').settle()
+  const row = id => one(tree, e => e.type === 'div' && e.props.key === id)
+  const labels = id => elements(row(id), e => e.type === 'span').map(e => e.children[0])
+  assert.deepEqual(labels('a'), [
+    `${text.contextWindow}: ${(262144).toLocaleString()}`,
+    `${text.maxOutputTokens}: ${(8192).toLocaleString()}`,
   ])
+  assert.deepEqual(labels('b'), [`${text.contextWindow}: ${(1048576).toLocaleString()}`])
+  assert.deepEqual(labels('c'), [`${text.maxOutputTokens}: ${(65536).toLocaleString()}`])
+  assert.deepEqual(labels('retired'), [])
+  assert.ok(hasText(row('retired'), text.unavailable))
+  assert.equal(elements(tree, e => e.props.key === 'legacy-override-only').length, 0)
+  assert.ok(hasText(row('a'), 'Model A'))
+  one(row('a'), e => e.type === 'code' && e.children.includes('a'))
+  assert.deepEqual(elements(tree, e => e.type === 'input'), switches(tree))
+  assert.deepEqual(elements(tree, e => e.type === 'button'), [button(tree, text.refresh)])
+  assert.equal(elements(tree, e => e.type === 'form').length, 0)
 })
 
-
-test('reads and writes runtime fields and model switches at the Host settings path', async t => {
+test('writes only model switches at the Host settings path', async t => {
   const address = { ...provider, settingsPath: ['profiles', 'work'] }
-  const profile = { executable: 'legacy-agy', cwd: 'work', disabledModels: ['b'] }
+  const profile = { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: ['b'] }
   const saved = { ns: address.settingsNs, revision: 7, value: { profiles: { work: profile } } }
   const writes = []
-  const { section, text } = await mount(t, {
+  const { section } = await mount(t, {
     providers: [address], api: { models: async () => ok(catalog) },
     settings: {
       describe: async () => ok({ writable: true, namespaces: [saved] }),
-      async mutate(ns, [op], revision) {
-        writes.push({ ns, path: Array.from(op.path), revision })
-        profile[op.path.at(-1)] = op.value
+      async mutate(ns, operations, revision) {
+        writes.push({ ns, operations: JSON.parse(JSON.stringify(operations)), revision })
+        for (const op of operations) profile[op.path.at(-1)] = Array.from(op.value)
         return ok({ ...saved, revision: ++saved.revision })
       },
     },
   })
-  const editor = section('ConfigEditor')
-  const tree = await editor.settle()
-  assert.equal(elements(tree, e => e.props.name === 'executable').length, 0)
-  const field = one(tree, e => e.props.name === 'cwd')
-  assert.equal(field.props.value, 'work')
-  field.props.onChange({ target: { value: 'new-work' } })
-  await button(editor.render(), text.saveConfig).props.onClick()
   const models = section('Models')
   const rows = switches(await models.settle())
   assert.deepEqual(rows.map(e => e.props.checked), [true, false])
   rows[1].props.onChange({ target: { checked: true } })
-  await models.settle()
-  assert.deepEqual(writes, [
-    { ns: address.settingsNs, path: ['profiles', 'work', 'cwd'], revision: 7 },
-    { ns: address.settingsNs, path: ['profiles', 'work', 'disabledModels'], revision: 8 },
-  ])
-})
-
-test('retries a runtime settings save once after a revision conflict', async t => {
-  let reads = 0
-  const writes = []
-  const settings = {
-    describe: async () => settingsView(++reads, []),
-    mutate: async (_namespace, operations, expectedRevision) => {
-      assert.equal(_namespace, provider.settingsNs)
-      writes.push({ operations, expectedRevision })
-      return writes.length === 1 ? fail('settings/conflict') : ok(view(3, []))
-    },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  let tree = await editor.settle()
-  one(tree, element => element.type === 'input' && element.props.name === 'model').props.onChange({ target: { value: 'gemini-4-neon-low' } })
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.deepEqual(writes.map(write => write.expectedRevision), [1, 2])
-  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].operations)), JSON.parse(JSON.stringify(writes[1].operations)))
-  assert.ok(hasText(editor.render(), text.configSaved))
-})
-
-test('saving again after a merge preserves other windows\' edits without another write', async t => {
-  let current = view(1, [])
-  const writes = []
-  const settings = {
-    describe: async () => ok({ writable: true, namespaces: [current] }),
-    async mutate(_ns, operations, revision) {
-      writes.push(Array.from(operations, op => op.path.at(-1)))
-      if (revision !== current.revision) return fail('settings/conflict')
-      const value = { ...current.value }
-      for (const op of operations) value[op.path.at(-1)] = op.value
-      current = { ...current, revision: revision + 1, value }
-      return ok(current)
-    },
-  }
-  const { section, text } = await mount(t, { settings })
-  const editor = section('ConfigEditor')
-  const tree = await editor.settle()
-  one(tree, el => el.props.name === 'model').props.onChange({ target: { value: ' model-b ' } })
-  current = { ...current, revision: 2, value: { ...current.value, cwd: 'external-dir' } }
-  await button(editor.render(), text.saveConfig).props.onClick()
-  const saved = editor.render()
-  assert.equal(one(saved, el => el.props.name === 'cwd').props.value, 'external-dir')
-  assert.equal(one(saved, el => el.props.name === 'model').props.value, 'model-b')
-  await button(saved, text.saveConfig).props.onClick()
-  assert.deepEqual(writes, [['model'], ['model']])
-  assert.equal(current.value.cwd, 'external-dir')
-})
-
-test('asks before overwriting a runtime field changed elsewhere', async t => {
-  let reads = 0
-  const writes = []
-  const settings = {
-    describe: async () => {
-      const snapshot = view(++reads, [])
-      if (reads > 1) snapshot.value.model = 'external-model'
-      return ok({ writable: true, namespaces: [snapshot] })
-    },
-    mutate: async (_namespace, operations, expectedRevision) => {
-      assert.equal(_namespace, provider.settingsNs)
-      writes.push({ operations, expectedRevision })
-      return writes.length === 1 ? fail('settings/conflict') : ok(view(3, []))
-    },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  let tree = await editor.settle()
-  one(tree, element => element.type === 'input' && element.props.name === 'model').props.onChange({ target: { value: 'gemini-4-neon-low' } })
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.equal(writes.length, 1)
-  assert.ok(hasText(editor.render(), text.configConflict))
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.deepEqual(writes.map(write => write.expectedRevision), [1, 2])
-  assert.ok(hasText(editor.render(), text.configSaved))
-})
-
-test('saves cleared optional runtime fields as empty values', async t => {
-  const original = view(1, [])
-  original.value.cwd = 'C:\\old-workspace'
-  original.value.authMethod = 'oauth'
-  const writes = []
-  const settings = {
-    describe: async () => ok({ writable: true, namespaces: [original] }),
-    mutate: async (_namespace, operations) => { writes.push(operations); return ok(view(2, [])) },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  let tree = await editor.settle()
-  for (const name of ['cwd', 'authMethod']) {
-    one(tree, element => element.type === 'input' && element.props.name === name).props.onChange({ target: { value: '' } })
-  }
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.deepEqual(JSON.parse(JSON.stringify(writes[0])), [
-    { op: 'set', path: ['cwd'], value: '' },
-    { op: 'set', path: ['authMethod'], value: '' },
-  ])
-})
-
-test('rejects an out-of-range request timeout without writing', async t => {
-  let writes = 0
-  const settings = {
-    describe: async () => settingsView(1, []),
-    mutate: async () => { writes += 1; return ok(view(2, [])) },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  let tree = await editor.settle()
-  one(tree, element => element.type === 'input' && element.props.name === 'requestTimeoutMs').props.onChange({ target: { value: '999' } })
-  tree = editor.render()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.equal(writes, 0)
-  assert.ok(hasText(editor.render(), text.configInvalidTimeout))
-})
-
-test('does not write runtime settings when nothing changed', async t => {
-  let writes = 0
-  const settings = {
-    describe: async () => settingsView(1, []),
-    mutate: async () => { writes += 1; return ok(view(2, [])) },
-  }
-  const { section, text } = await mount(t, { settings, api: { models: async () => [] } })
-  const editor = section('ConfigEditor')
-  const tree = await editor.settle()
-  await button(tree, text.saveConfig).props.onClick()
-  assert.equal(writes, 0)
-  assert.ok(hasText(editor.render(), text.configSaved))
+  assert.deepEqual(switches(await models.settle()).map(e => e.props.checked), [true, true])
+  assert.deepEqual(writes, [{ ns: address.settingsNs, revision: 7, operations: [
+    { op: 'set', path: ['profiles', 'work', 'disabledModels'], value: [] },
+  ] }])
+  assert.deepEqual(profile, { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: [] })
 })
 
 test('composer telemetry distinguishes partial billing, unknown capacity, and measured zero cache hits', async t => {
@@ -451,36 +311,36 @@ test('the browser mounts the same wire types and method signatures as the Host',
     result: codec(d.result),
   }))
   assert.deepEqual(describe(mounted.descriptors), describe(TYPERT.invocations))
+  const schema = mounted.descriptors.find(d => d.method === 'models').result.create()
+  for (const limits of [{}, { contextWindow: 1 }, { maxOutputTokens: 1 }, { contextWindow: 256, maxOutputTokens: 64 }]) {
+    assert.ok(schema.safeParse([{ ...catalog[0], ...limits }]).success)
+  }
+  for (const field of ['contextWindow', 'maxOutputTokens']) {
+    for (const invalid of [0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.ok(!schema.safeParse([{ ...catalog[0], [field]: invalid }]).success)
+    }
+  }
+  assert.ok(!schema.safeParse([{ ...catalog[0], contextWindows: {} }]).success)
 })
 
-test('can start login and retry runtime settings after a failed read', async t => {
-  let reads = 0
-  const { section, text } = await mount(t, {
-    api: { beginLogin: async id => handle(id), cancelLogin: async () => ok(true) },
-    settings: { describe: async () => ++reads === 1 ? fail('settings/unavailable') : settingsView(1, []) },
-  })
-  const editor = section('ConfigEditor')
-  const failed = await editor.settle()
-  assert.ok(hasText(failed, text.configLoadFailed))
-  const login = section('Login')
-  await button(login.render(), text.login).props.onClick()
-  assert.equal(one(login.render(), e => e.type === 'a').props.href, authUrl)
-  button(failed, text.configRetry).props.onClick()
-  assert.equal(one(await editor.settle(), e => e.props.name === 'cwd').props.value, '')
-  assert.equal(reads, 2)
-})
-
-test('first settings read failure hides switches; refresh reveals the saved values', async t => {
+test('login and catalog limits work during a settings read failure; refresh restores switches', async t => {
   let reads = 0
   const forces = []
   const { section, text } = await mount(t, {
-    api: { models: async force => { forces.push(force); return ok(catalog) } },
+    api: {
+      models: async force => { forces.push(force); return ok([{ ...catalog[0], contextWindow: 256 }, catalog[1]]) },
+      beginLogin: async id => handle(id), cancelLogin: async () => ok(true),
+    },
     settings: { describe: async () => ++reads === 1 ? fail('settings/unavailable') : settingsView(4, ['b']) },
   })
   const models = section('Models')
   let tree = await models.settle()
   assert.ok(hasText(tree, text.settingsFailed))
+  assert.ok(hasText(tree, `${text.contextWindow}: 256`))
   assert.equal(switches(tree).length, 0, 'unknown settings do not imply enabled models')
+  const login = section('Login')
+  await button(login.render(), text.login).props.onClick()
+  assert.equal(one(login.render(), e => e.type === 'a').props.href, authUrl)
   const refresh = button(tree, text.refresh)
   assert.ok(!refresh.props.disabled)
   refresh.props.onClick()
@@ -491,70 +351,27 @@ test('first settings read failure hides switches; refresh reveals the saved valu
   assert.deepEqual(switches(tree).map(e => e.props.checked), [true, false])
 })
 
-const windowInput = (tree, text, id) => one(tree, e => e.props['aria-label'] === `${text.contextWindow} (${id})`)
-const submitWindow = (tree, text, id) => one(tree, e => e.type === 'form' &&
-  elements(e, child => child.props['aria-label'] === `${text.contextWindow} (${id})`).length > 0).props.onSubmit({ preventDefault() {} })
-
-test('saves and clears an exact model window at the Host settings path, merging concurrent changes', async t => {
-  const address = { ...provider, settingsPath: ['profiles', 'work'] }
-  let revision = 1
-  const profile = { cwd: 'keep', disabledModels: ['b'], contextWindows: { 'a-other': 111 } }
-  const current = () => ({ ns: address.settingsNs, revision, value: { profiles: { work: structuredClone(profile) } } })
-  const writes = []
-  const { section, text } = await mount(t, { providers: [address], api: { models: async () => ok(catalog) }, settings: {
-    describe: async () => ok({ writable: true, namespaces: [current()] }),
-    async mutate(ns, [op], expectedRevision) {
-      assert.equal(ns, address.settingsNs)
-      assert.deepEqual(Array.from(op.path), ['profiles', 'work', 'contextWindows'])
-      writes.push(expectedRevision)
-      if (expectedRevision !== revision) return fail('settings/conflict')
-      profile.contextWindows = { ...op.value }
-      revision++
-      return ok(current())
-    },
-  } })
-  const models = section('Models')
-  let tree = await models.settle()
-  assert.ok(hasText(tree, 'Model A'))
-  assert.ok(one(tree, e => e.type === 'code' && e.children.includes('a')))
-  assert.equal(elements(tree, e => e.type === 'code' && e.children.includes('a-other')).length, 0)
-  assert.equal(windowInput(tree, text, 'a-other').props.value, '111')
-  assert.equal(windowInput(tree, text, 'a').props.value, '')
-  windowInput(tree, text, 'a').props.onChange({ target: { value: '131072' } })
-  profile.contextWindows['a-other'] = 222
-  revision++
-  await submitWindow(models.render(), text, 'a')
-  tree = models.render()
-  assert.equal(windowInput(tree, text, 'a').props.value, '131072')
-  assert.equal(windowInput(tree, text, 'a-other').props.value, '222')
-  const savedText = `a · ${text.windowSaved}`
-  assert.ok(hasText(tree, savedText))
-  windowInput(tree, text, 'a').props.onChange({ target: { value: '' } })
-  assert.ok(!hasText(models.render(), savedText))
-  await submitWindow(models.render(), text, 'a')
-  assert.ok(hasText(models.render(), savedText))
-  assert.deepEqual(profile, { cwd: 'keep', disabledModels: ['b'], contextWindows: { 'a-other': 222 } })
-  assert.deepEqual(writes, [1, 2, 3])
+test('read-only profiles disable model switches and still show catalog limits', async t => {
+  const { section, text } = await mount(t, {
+    api: { models: async () => ok([{ ...catalog[0], maxOutputTokens: 8192 }]) },
+    settings: { describe: async () => ok({ writable: false, namespaces: [view(2, [])] }) },
+  })
+  const tree = await section('Models').settle()
+  assert.ok(one(tree, e => e.props.role === 'switch').props.disabled)
+  assert.ok(hasText(tree, text.readOnly))
+  assert.ok(!hasText(tree, text.changes))
+  assert.ok(hasText(tree, `${text.maxOutputTokens}: ${(8192).toLocaleString()}`))
 })
 
-test('validates context window drafts and respects read-only settings', async t => {
-  const { section, text } = await mount(t, { api: { models: async () => ok(catalog) }, settings: {
-    describe: async () => settingsView(1, []), mutate: async () => assert.fail('invalid value was submitted'),
-  } })
-  const models = section('Models')
-  let tree = await models.settle()
-  for (const value of ['0', '-2', '0.5', '1e4', '9007199254740992', 'abc']) {
-    windowInput(tree, text, 'a').props.onChange({ target: { value } })
-    tree = models.render()
-    assert.ok(windowInput(tree, text, 'a').props['aria-invalid'])
-    assert.ok(button(tree, text.saveWindow).props.disabled)
-    await submitWindow(tree, text, 'a')
-    assert.ok(hasText(tree, text.windowInvalid))
-  }
-  const readOnly = await mount(t, { api: { models: async () => ok(catalog) }, settings: {
-    describe: async () => ok({ writable: false, namespaces: [view(2, [])] }),
-  } })
-  assert.ok(windowInput(await readOnly.section('Models').settle(), readOnly.text, 'a').props.disabled)
+test('an empty catalog stays empty even with a saved model switch', async t => {
+  const { section, text } = await mount(t, {
+    api: { models: async () => ok([]) },
+    settings: { describe: async () => settingsView(2, ['retired']) },
+  })
+  const tree = await section('Models').settle()
+  assert.ok(hasText(tree, text.empty))
+  assert.ok(hasText(tree, text.unavailable))
+  assert.equal(switches(tree).length, 1)
 })
 
 test('disabling the last model retries a revision conflict and keeps a switch for recovery', async t => {

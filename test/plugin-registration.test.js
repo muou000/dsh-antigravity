@@ -8,11 +8,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { apply, Config } from '../index.js'
 
-function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {} } = {}) {
+function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {}, sessions } = {}) {
   const disposed = []
   const ctx = {
     subprocess,
     attachments,
+    sessions,
     // The Remote contract is tested separately with a real Cordis scope.
     plugin() {},
     inject() {}, // Optional session projections are tested in telemetry.test.js.
@@ -218,31 +219,39 @@ test('loads the model catalog once when the plugin is applied', async () => {
   cleanup()
 })
 
-test('context windows follow the exact selected model and the current catalog', async t => {
+test('built-in capacity is available before generation and unknown models learn from ACP', async t => {
   const route = 'antigravity'
   const model = 'gemini-4-neon'
   const alias = 'gemini-4-neon-high'
-  const config = Config({ contextWindows: { 'claude-4-opus': 64000 } })
+  const unknownModel = 'claude-4-opus'
+  const config = Config({ contextWindows: { [model]: 16000, [unknownModel]: 64000 } })
+  assert.deepEqual(Object.keys(Config.dict), ['disabledModels'])
   const subprocess = acpSubprocess({ onPrompt({ sessionId }, peer) {
     peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1200, size: 32768 } })
   } })
   let adapter
   const { ctx } = contextFor({ subprocess, onAdapter(value) { adapter = value } })
   t.after(apply(ctx, config))
-  const prepare = async id => (await adapter.prepareCall(route, id)).model.context?.contextWindow
-  assert.equal(await prepare(alias), undefined)
-  assert.equal(await prepare('claude-4-opus'), 64000)
+  const capacity = async id => (await adapter.prepareCall(route, id)).model.context?.contextWindow
+  assert.equal(await capacity(alias), 1048576)
+  assert.equal(await capacity(model), 1048576)
+  assert.equal(await capacity(unknownModel), undefined)
+  assert.deepEqual(await adapter.settingsModels(), [
+    { id: model, name: 'Gemini 4 Neon', contextWindow: 1048576, maxOutputTokens: 262144 },
+    { id: unknownModel, name: 'Claude 4 Opus' },
+  ])
+
   const stream = await turn(adapter, { model: alias })
   assert.ok(!stream.some(chunk => chunk.type === 'usage'))
-  assert.equal(await prepare(alias), 32768)
-  assert.equal(await prepare(model), 32768)
-  assert.equal(await prepare('claude-4-opus'), 64000)
-  config.contextWindows = { [model]: 16000 }
-  assert.equal(await prepare(alias), 16000)
-  config.contextWindows = {}
-  assert.equal(await prepare(alias), 32768)
+  assert.equal(stream.at(-1).replayState.response.antigravityContext.size, 32768)
+  assert.equal(await capacity(alias), 1048576)
+  assert.equal(await capacity(unknownModel), undefined)
+  await turn(adapter, { model: unknownModel })
+  assert.equal(await capacity(unknownModel), 32768)
+  assert.equal((await adapter.settingsModels())[1].contextWindow, 32768)
   adapter.refreshCatalog()
-  assert.equal(await prepare(alias), undefined)
+  assert.equal(await capacity(alias), 1048576)
+  assert.equal(await capacity(unknownModel), undefined)
 })
 
 test('a 20-model catalog serves the default call without probing other models and shares selected-model probes', async t => {
@@ -342,20 +351,25 @@ test('CLI fallback preserves confirmed image capability and leaves unobserved ca
 })
 
 test('a clean ACP exit releases the shutdown grace timer', async t => {
-  const graceMs = 321
+  const graceMs = 5000
   const scheduled = t.mock.method(globalThis, 'setTimeout')
   const cleared = t.mock.method(globalThis, 'clearTimeout')
   let adapter
   const { ctx } = contextFor({ subprocess: acpSubprocess(), onAdapter: value => { adapter = value } })
-  t.after(apply(ctx, { shutdownGraceMs: graceMs }))
+  t.after(apply(ctx, {}))
   await adapter.settingsModels()
 
-  for (const call of scheduled.mock.calls.filter(call => call.arguments[1] === graceMs)) {
+  const graceTimers = scheduled.mock.calls.filter(call => call.arguments[1] === graceMs)
+  assert.equal(graceTimers.length, 1)
+  for (const call of graceTimers) {
     assert.ok(cleared.mock.calls.some(clear => clear.arguments[0] === call.result), 'grace timer still active')
   }
 })
 
 test('a stalled ACP exit terminates the process after the grace period', async t => {
+  const setTimer = globalThis.setTimeout
+  const timers = t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    setTimer(callback, delay === 5000 ? 0 : delay, ...args))
   const subprocess = acpSubprocess()
   const spawn = subprocess.spawn
   const eof = Promise.withResolvers()
@@ -369,48 +383,61 @@ test('a stalled ACP exit terminates the process after the grace period', async t
   }
   let adapter
   const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
-  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+  t.after(apply(ctx, {}))
   await eof.promise
   assert.equal(terminations, 0)
   await adapter.settingsModels()
   assert.equal(terminations, 1)
+  assert.ok(timers.mock.calls.some(call => call.arguments[1] === 5000))
 })
 
-test('changing the working directory retries discovery and legacy profiles always launch agy', async t => {
+test('prepared calls use their own DSH session workspace and ignore legacy profile overrides', async t => {
   const workspace = resolve('workspace')
-  let cwd = resolve('missing-workspace')
+  const otherWorkspace = resolve('worktree')
   const lookups = []
   const launches = []
-  const subprocess = acpSubprocess()
+  const sessionDirs = []
+  const selected = []
+  const subprocess = acpSubprocess({
+    onSessionNew({ cwd }) { sessionDirs.push(cwd) },
+    onSelect({ configId, value }) { if (configId === 'model') selected.push(value) },
+  })
   const spawn = subprocess.spawn
   subprocess.resolveExecutable = async command => { lookups.push(command); return command }
   subprocess.spawn = options => {
     launches.push(options)
-    if (options.cwd !== workspace) throw new Error('working directory not found')
     return spawn(options)
   }
-  const profile = Config({ executable: 'legacy-agy', shutdownGraceMs: 100 })
-  assert.ok(!Object.hasOwn(Config.dict, 'executable'))
-  let adapter
-  const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
-  t.after(apply(ctx, { ...profile, cwd: { get: () => cwd } }))
-  await assert.rejects(adapter.listModels('antigravity'), { code: 'DISCOVERY_FAILED' })
-  assert.deepEqual(launches.map(options => options.argv), [['agy', 'acp'], ['agy', 'models']])
-
-  cwd = workspace
-  const model = 'gemini-4-neon'
-  const [prepared, settings, listed] = await Promise.all([
-    adapter.prepareCall('antigravity', model), adapter.settingsModels(), adapter.listModels('antigravity'),
+  const sessions = new Map([
+    ['first-session', { header: { cwd: workspace } }],
+    ['second-session', { header: { cwd: otherWorkspace } }],
   ])
-  assert.equal(prepared.model.id, model)
-  assert.equal(settings[0].id, model)
-  assert.equal(listed[0].id, model)
-  assert.equal(subprocess.counts.spawn, 1)
+  const profile = Config({
+    executable: 'legacy-agy', cwd: resolve('removed-workspace'), model: 'claude-4-opus',
+    authMethod: 'legacy-auth', shutdownGraceMs: 100, requestTimeoutMs: 1000,
+  })
+  const scope = new Context()
+  t.after(() => scope.fiber.dispose())
+  let adapter
+  const { ctx } = contextFor({ subprocess, sessions, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, profile))
+  const runtime = new LlmRuntime(scope)
+  t.after(runtime.registerAdapter(['antigravity'], adapter))
 
-  cwd = resolve('other-workspace')
-  const chunks = await Array.fromAsync(prepared.stream({ model, messages: [question] }))
-  assert.equal(chunks.at(-1).reason.kind, 'stop')
-  assert.equal(launches.at(-1).cwd, workspace)
+  const [first, second] = await Promise.all([
+    runtime.prepareCall({ provider: 'antigravity', model: 'gemini-4-neon' }),
+    runtime.prepareCall({ provider: 'antigravity', model: 'gemini-4-neon' }),
+  ])
+  assert.equal(launches.length, 1)
+  for (const [call, sessionId] of [[first, 'first-session'], [second, 'second-session']]) {
+    const chunks = await Array.fromAsync(call.stream({ ...call.config, sessionId, messages: [question] }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+  }
+  assert.equal((await turn(adapter, { model: undefined })).at(-1).reason.kind, 'stop')
+  assert.deepEqual(launches.map(options => options.cwd), [process.cwd(), workspace, otherWorkspace, process.cwd()])
+  assert.deepEqual(launches.map(options => options.graceMs), [5000, 5000, 5000, 5000])
+  assert.deepEqual(sessionDirs, launches.map(options => options.cwd))
+  assert.deepEqual(selected, ['gemini-4-neon', 'gemini-4-neon', 'gemini-4-neon'])
   assert.deepEqual(lookups, ['agy', 'agy', 'agy', 'agy'])
 })
 
@@ -420,7 +447,7 @@ test('cancelling a catalog waiter settles preparation and streaming while discov
   subprocess.resolveExecutable = () => gate.promise
   let adapter
   const { ctx } = contextFor({ subprocess, onAdapter: value => { adapter = value } })
-  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+  t.after(apply(ctx, {}))
   const model = 'gemini-4-neon'
   const controller = new AbortController()
   const survivor = adapter.prepareCall('antigravity', model)
@@ -446,7 +473,7 @@ test('DSH prepares the default alias and dispatches it to the ACP catalog model'
   t.after(() => scope.fiber.dispose())
   const { ctx } = contextFor({ subprocess: acpSubprocess() })
   ctx.llm = new LlmRuntime(scope)
-  t.after(apply(ctx, { shutdownGraceMs: 100 }))
+  t.after(apply(ctx, {}))
 
   const model = 'gemini-4-neon-high'
   const call = await ctx.llm.prepareCall({ provider: 'antigravity', model })
@@ -580,7 +607,7 @@ const question = { role: 'user', content: [{ type: 'text', text: 'Read marker 7.
 function registerFixture(t, hooks, attachments) {
   let adapter
   const { ctx } = contextFor({ subprocess: acpSubprocess(hooks), attachments, onAdapter(value) { adapter = value } })
-  t.after(apply(ctx, { requestTimeoutMs: 3000, shutdownGraceMs: 100 }))
+  t.after(apply(ctx, {}))
   return adapter
 }
 

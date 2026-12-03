@@ -15,7 +15,10 @@ const result = codec('completed', z.literal(true))
 const method = (parameters, result) => ({ service, invocation: { kind: 'direct' }, parameters, result })
 const remote = createTypertRemoteInfo({ package: packageName, methods: {
   'antigravity/models': method([parameter('refresh', codec('refresh', z.boolean()))],
-    codec('models', z.array(z.strictObject({ id: z.string(), name: z.string() })))),
+    codec('models', z.array(z.strictObject({
+      id: z.string(), name: z.string(),
+      contextWindow: z.int().positive().optional(), maxOutputTokens: z.int().positive().optional(),
+    })))),
   'antigravity/beginLogin': method([id], codec('login', z.strictObject({
     id: z.uuidv4(), url: z.url({ protocol: /^https$/ }), expiresAt: z.int().positive(),
   }))),

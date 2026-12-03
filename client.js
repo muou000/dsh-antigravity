@@ -22,7 +22,10 @@ window.__ModuleLoader__.load({
     const contribution = {
       package: packageName,
       descriptors: [
-        method('models', [parameter('refresh', codec('refresh', z.boolean()))], codec('models', z.array(z.strictObject({ id: z.string(), name: z.string() })))),
+        method('models', [parameter('refresh', codec('refresh', z.boolean()))], codec('models', z.array(z.strictObject({
+          id: z.string(), name: z.string(),
+          contextWindow: z.int().positive().optional(), maxOutputTokens: z.int().positive().optional(),
+        })))),
         method('beginLogin', [attemptId], codec('login', z.strictObject({
           id: z.uuidv4(), url: z.url({ protocol: /^https$/ }), expiresAt: z.int().positive(),
         }))),
@@ -76,7 +79,7 @@ window.__ModuleLoader__.load({
         login: 'Sign in with Google', starting: 'Opening Google sign-in…',
         paste: 'Paste the authorization code or callback URL from Google.', open: 'If the browser did not open, open Google sign-in',
         submit: 'Finish sign-in', submitting: 'Finishing sign-in…', cancel: 'Cancel', signedIn: 'Signed in to Antigravity.',
-        beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check that agy is on the DSH Host PATH and the working directory exists.',
+        beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check that agy is on the DSH Host PATH.',
         agyFailed: 'The agy sign-in process stopped. Check agy on the Host, then start a new sign-in.',
         timedOut: 'agy did not return a sign-in link in time. Check agy on the Host and try again.',
         authRejected: 'Authorization did not complete. Start a new sign-in and use its new code or callback URL.',
@@ -88,33 +91,19 @@ window.__ModuleLoader__.load({
         expired: 'This sign-in has expired. Start again to get a new authorization link.',
         models: 'Available models', loading: 'Loading models…', refresh: 'Refresh models',
         changes: 'Model switches save automatically. If you turn off your current model, choose another in the model picker. To create an image, try “Generate an image of a cat” or “/image a cat”.',
-        contextWindow: 'Context window (tokens)', windowHelp: 'Enter the model’s total input and output capacity in tokens. Clear the field and save to remove an override.',
-        saveWindow: 'Save limit', windowSaved: 'Window setting saved. It takes effect on the next request to this model.',
-        windowInvalid: 'Enter a positive whole number of tokens, or leave the field blank.',
+        contextWindow: 'Context window (tokens)', maxOutputTokens: 'Reference max output (tokens)',
         allOff: 'All Antigravity models are off. Turn one on to use it in the model picker.',
-        empty: 'Antigravity did not return any models.', loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
+        empty: 'Antigravity did not return any models.', unavailable: 'Not in the current catalog',
+        loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
         saveFailed: 'Could not save the change. Refresh and try again.', saving: 'Saving…',
-        configTitle: 'Antigravity runtime', configDescription: 'Controls agy startup and ACP requests on the Host.',
-        tab: 'Antigravity', pageTitle: 'Antigravity settings', configLoading: 'Loading runtime settings…',
-        cwd: 'Working directory', model: 'Default model (fallback)', authMethod: 'ACP authentication method ID (optional)',
-        modelHelp: 'Used only when a request has no model. Enter a model ID supported by agy.',
-        authMethodHelp: "Leave blank for agy's default. Set only a method advertised by agy; Google sign-in is separate.",
-        requestTimeoutMs: 'Request timeout (ms)', shutdownGraceMs: 'Shutdown grace period (ms)',
-        saveConfig: 'Save runtime settings', configSaving: 'Saving runtime settings…', configSaved: 'Runtime settings saved.',
-        configLoadFailed: 'Could not read runtime settings. Check the connection and try again.', configRetry: 'Retry',
-        configSaveFailed: 'Could not save runtime settings. Check the connection and try again; your draft is preserved.',
-        configConflict: 'A runtime setting changed elsewhere. Save again to overwrite it with your draft.',
-        configReadOnly: 'Runtime settings are read-only in this profile.',
-        configInvalidModel: 'Default model must not be empty.',
-        configInvalidTimeout: 'Request timeout must be a whole number from 1,000 to 2,147,483,647 ms.',
-        configInvalidGrace: 'Shutdown grace period must be a whole number from 100 to 2,147,483,647 ms.',
+        tab: 'Antigravity', pageTitle: 'Antigravity settings',
       },
       zh: {
         login: '使用 Google 登录', starting: '正在打开 Google 登录页面…',
         paste: '粘贴 Google 返回的授权码或完整回调地址。', open: '浏览器未自动打开？打开 Google 登录页面',
         submit: '完成登录', submitting: '正在完成登录…', cancel: '取消', signedIn: '已登录 Antigravity。',
-        beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请确认 DSH Host 能通过 PATH 找到 agy，且工作目录存在。',
+        beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请确认 DSH Host 能通过 PATH 找到 agy。',
         agyFailed: 'agy 登录进程已停止。请检查 Host 上的 agy，然后重新登录。',
         timedOut: '等待 agy 返回登录链接超时。请检查 Host 上的 agy，然后重试。',
         authRejected: '授权未完成。请重新登录，并使用新返回的授权码或回调地址。',
@@ -126,27 +115,13 @@ window.__ModuleLoader__.load({
         expired: '本次登录已过期。请重新登录，获取新的授权链接。',
         models: '可用模型', loading: '正在加载模型…', refresh: '刷新模型',
         changes: '模型开关会自动保存。关闭当前模型后，请在模型选择器中改选其他模型。要生成图片，可以说「帮我生成一张猫咪图片」或输入「生图：一只猫咪」。',
-        contextWindow: '上下文窗口（token）', windowHelp: '填写模型支持的输入与输出 token 总容量。清空并保存可移除该模型的手动设置。',
-        saveWindow: '保存上限', windowSaved: '窗口设置已保存，将从该模型的下一次请求生效。',
-        windowInvalid: '请填写正整数 token 数，或将输入框留空。',
+        contextWindow: '上下文窗口（token）', maxOutputTokens: '参考最大输出（token）',
         allOff: '所有 Antigravity 模型均已关闭。开启一个模型后，即可在模型选择器中使用。',
-        empty: 'Antigravity 未返回任何模型。', loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
+        empty: 'Antigravity 未返回任何模型。', unavailable: '当前目录不可用',
+        loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
         saveFailed: '未能保存更改，请刷新后重试。', saving: '正在保存…',
-        configTitle: 'Antigravity 运行配置', configDescription: '用于控制 Host 上 agy 的启动和 ACP 请求。',
-        tab: 'Antigravity', pageTitle: 'Antigravity 设置', configLoading: '正在加载运行配置…',
-        cwd: '工作目录', model: '默认模型（备用）', authMethod: 'ACP 认证方法 ID（可选）',
-        modelHelp: '仅在请求未指定模型时使用。请填写 agy 支持的模型 ID。',
-        authMethodHelp: '留空则使用 agy 默认方式。仅填写 agy 公布的方法；Google 登录使用单独的登录按钮。',
-        requestTimeoutMs: '请求超时（毫秒）', shutdownGraceMs: '退出宽限期（毫秒）',
-        saveConfig: '保存运行配置', configSaving: '正在保存运行配置…', configSaved: '运行配置已保存。',
-        configLoadFailed: '无法读取运行配置，请检查连接后重试。', configRetry: '重试',
-        configSaveFailed: '无法保存运行配置，请检查连接后重试；草稿已保留。',
-        configConflict: '运行设置已被其他操作修改。再次保存将用当前草稿覆盖。',
-        configReadOnly: '当前配置中的运行设置为只读。',
-        configInvalidModel: '默认模型不能为空。',
-        configInvalidTimeout: '请求超时必须为 1,000 至 2,147,483,647 之间的整数毫秒。',
-        configInvalidGrace: '退出宽限期必须为 100 至 2,147,483,647 之间的整数毫秒。',
+        tab: 'Antigravity', pageTitle: 'Antigravity 设置',
       },
     }
     const stack = { display: 'grid', gap: 8, minWidth: 0 }
@@ -181,42 +156,24 @@ window.__ModuleLoader__.load({
         const profile = provider.settingsPath.reduce((value, key) => value?.[key], view.value)
         return profile?.disabledModels ?? []
       }
-      async function updateSetting(snapshot, makeOperation) {
+      async function setEnabled(snapshot, id, enabled) {
         const { provider } = snapshot
         for (let attempt = 0; ; attempt++) {
           if (!snapshot.writable) throw new Error('settings/read-only')
-          const op = makeOperation(snapshot.view)
-          if (!op) return snapshot
+          const disabled = new Set(disabledIds(provider, snapshot.view))
+          if (disabled.has(id) === !enabled) return snapshot
+          if (enabled) disabled.delete(id)
+          else disabled.add(id)
+          const op = { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
           const result = await settings.mutate(provider.settingsNs, [op], snapshot.view.revision)
           if (result.ok) return { provider, writable: true, view: result.value }
           if (result.error.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error.code)
           snapshot = await readSettings(provider)
         }
       }
-      function setEnabled(snapshot, id, enabled) {
-        const { provider } = snapshot
-        return updateSetting(snapshot, view => {
-          const disabled = new Set(disabledIds(provider, view))
-          if (disabled.has(id) === !enabled) return
-          if (enabled) disabled.delete(id)
-          else disabled.add(id)
-          return { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
-        })
-      }
-      function setWindow(snapshot, id, tokens) {
-        const { settingsPath } = snapshot.provider
-        return updateSetting(snapshot, view => {
-          const windows = new Map(Object.entries(profileAt(view, settingsPath).contextWindows ?? {}))
-          if (windows.get(id) === tokens) return
-          if (tokens === undefined) windows.delete(id)
-          else windows.set(id, tokens)
-          return { op: 'set', path: [...settingsPath, 'contextWindows'], value: Object.fromEntries(windows) }
-        })
-      }
       return {
-        readSettings, disabledIds, setEnabled, setWindow,
+        readSettings, disabledIds, setEnabled,
         models: async (refresh = false) => unwrap(await api.models(refresh)),
-        mutate: (namespace, operations, revision) => settings.mutate(namespace, operations, revision),
         watchSettings: refresh => ctx.remote.$on('settings/document-updated', refresh),
         begin: async id => unwrap(await api.beginLogin(id)),
         submit: async (id, value) => unwrap(await api.submitLogin(id, value)),
@@ -356,132 +313,6 @@ window.__ModuleLoader__.load({
         error ? message(t(error), true) : null)
     }
 
-    function configDraft(snapshot) {
-      const profile = profileAt(snapshot.view, snapshot.provider.settingsPath)
-      return {
-        cwd: typeof profile.cwd === 'string' ? profile.cwd : '',
-        model: typeof profile.model === 'string' && profile.model.length > 0 ? profile.model : 'gemini-4-neon-high',
-        authMethod: typeof profile.authMethod === 'string' ? profile.authMethod : '',
-        requestTimeoutMs: String(Number.isFinite(profile.requestTimeoutMs) ? profile.requestTimeoutMs : 180000),
-        shutdownGraceMs: String(Number.isFinite(profile.shutdownGraceMs) ? profile.shutdownGraceMs : 5000),
-      }
-    }
-
-    function ConfigEditor({ ops, t }) {
-      const [snapshot, setSnapshot] = useState(null)
-      const [draft, setDraft] = useState(null)
-      const [loading, setLoading] = useState(true)
-      const [saving, setSaving] = useState(false)
-      const [status, setStatus] = useState(null)
-      const [loadAttempt, setLoadAttempt] = useState(0)
-      useEffect(() => {
-        let live = true
-        async function refresh() {
-          setLoading(true)
-          try {
-            const current = await ops.readSettings()
-            if (!live) return
-            setSnapshot(current)
-            setDraft(configDraft(current))
-            setStatus(null)
-          } catch {
-            // With no draft, the settled view offers a retry.
-          } finally {
-            if (live) setLoading(false)
-          }
-        }
-        void refresh()
-        return () => { live = false }
-      }, [ops, loadAttempt])
-      if (!draft) {
-        return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
-          h('legend', null, t('configTitle')),
-          loading ? message(t('configLoading')) : message(t('configLoadFailed'), true),
-          !loading && h('div', { style: actions }, button(t('configRetry'), { onClick: () => setLoadAttempt(n => n + 1) })))
-      }
-      const disabled = loading || saving || !snapshot?.writable
-      const fieldHelp = { model: 'modelHelp', authMethod: 'authMethodHelp' }
-      const field = (name, type = 'text', extra = {}) => {
-        const helpKey = fieldHelp[name]
-        const helpId = helpKey ? `antigravity-config-${name}-help` : undefined
-        return h('label', { key: name, style: stack },
-          t(name), h('input', {
-            ...extra, id: `antigravity-config-${name}`, name, type, value: draft[name], disabled, style: control,
-            'aria-describedby': helpId,
-            onChange: event => { setDraft(current => ({ ...current, [name]: event.target.value })); setStatus(null) },
-          }),
-          helpKey ? h('span', { id: helpId, style: note }, t(helpKey)) : null)
-      }
-      async function save() {
-        if (disabled) return
-        const model = draft.model.trim()
-        const timeout = Number(draft.requestTimeoutMs)
-        const grace = Number(draft.shutdownGraceMs)
-        if (!model) { setStatus('configInvalidModel'); return }
-        if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 2147483647) { setStatus('configInvalidTimeout'); return }
-        if (!Number.isInteger(grace) || grace < 100 || grace > 2147483647) { setStatus('configInvalidGrace'); return }
-        const values = {
-          cwd: draft.cwd.trim(), model,
-          authMethod: draft.authMethod.trim(), requestTimeoutMs: timeout, shutdownGraceMs: grace,
-        }
-        const { provider } = snapshot
-        const original = profileAt(snapshot.view, provider.settingsPath)
-        const defaults = { cwd: '', model: 'gemini-4-neon-high', authMethod: '', requestTimeoutMs: 180000, shutdownGraceMs: 5000 }
-        const numeric = new Set(['requestTimeoutMs', 'shutdownGraceMs'])
-        const comparable = (name, value) => numeric.has(name) ? Number(value ?? defaults[name]) : value ?? defaults[name]
-        const changed = Object.fromEntries(Object.entries(values).filter(([name, value]) =>
-          comparable(name, value) !== comparable(name, original[name])))
-        const operations = Object.entries(changed).map(([name, value]) => ({ op: 'set', path: [...provider.settingsPath, name], value }))
-        if (operations.length === 0) { setStatus('configSaved'); return }
-        setSaving(true)
-        setStatus(null)
-        try {
-          let current = snapshot
-          for (let attempt = 0; attempt < 2; attempt++) {
-            if (!current.writable) throw new Error('settings/read-only')
-            const result = await ops.mutate(provider.settingsNs, operations, current.view.revision)
-            if (result.ok) {
-              const saved = { ...current, view: result.value }
-              setSnapshot(saved)
-              setDraft(configDraft(saved))
-              setStatus('configSaved')
-              return
-            }
-            if (result.error?.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error?.code ?? 'settings/write-failed')
-            current = await ops.readSettings(provider)
-            const rebased = configDraft(current)
-            for (const name of Object.keys(changed)) rebased[name] = draft[name]
-            setSnapshot(current)
-            setDraft(rebased)
-            const latest = profileAt(current.view, current.provider.settingsPath)
-            const overlaps = Object.keys(changed).some(name => {
-              const actual = comparable(name, latest[name])
-              return actual !== comparable(name, original[name]) && actual !== comparable(name, changed[name])
-            })
-            if (overlaps) { setStatus('configConflict'); return }
-          }
-        } catch (error) {
-          setStatus(error?.message === 'settings/read-only' ? 'configReadOnly'
-            : error?.message === 'settings/conflict' ? 'configConflict' : 'configSaveFailed')
-        } finally { setSaving(false) }
-      }
-      return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
-        h('legend', null, t('configTitle')),
-        h('p', { style: note }, t('configDescription')),
-        field('cwd'), field('model'), field('authMethod'),
-        field('requestTimeoutMs', 'number', { min: 1000, max: 2147483647, step: 1 }),
-        field('shutdownGraceMs', 'number', { min: 100, max: 2147483647, step: 1 }),
-        status ? message(t(status), status !== 'configSaved') : null,
-        h('div', { style: actions }, button(saving ? t('configSaving') : t('saveConfig'), { disabled, onClick: save })),
-        !snapshot.writable ? message(t('configReadOnly')) : null)
-    }
-
-    function profileAt(view, path) {
-      let value = view?.value
-      for (const key of path) value = value?.[key]
-      return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
-    }
-
     function Models({ ops, t, refreshKey }) {
       const [catalog, setCatalog] = useState([])
       const [snapshot, setSnapshot] = useState(null)
@@ -490,8 +321,6 @@ window.__ModuleLoader__.load({
       const [catalogError, setCatalogError] = useState(false)
       const [settingsError, setSettingsError] = useState(false)
       const [saveError, setSaveError] = useState(false)
-      const [windowDrafts, setWindowDrafts] = useState(() => new Map())
-      const [savedWindowId, setSavedWindowId] = useState(null)
       const [refreshCount, setRefreshCount] = useState(0)
       const saveLock = useRef(false)
       const lastManualRefresh = useRef(0)
@@ -523,70 +352,37 @@ window.__ModuleLoader__.load({
           .finally(() => { if (live) setLoading(false) })
         return () => { live = false }
       }, [ops, refreshCount, refreshKey])
-      async function persist(change) {
-        if (saveLock.current || !snapshot?.writable || settingsError) return false
+      async function persist(id, enabled) {
+        if (saveLock.current || !snapshot?.writable || settingsError) return
         saveLock.current = true
         setSaving(true)
         setSaveError(false)
         try {
-          const next = await change(snapshot)
+          const next = await ops.setEnabled(snapshot, id, enabled)
           setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
-          return true
-        } catch { setSaveError(true); return false }
+        } catch { setSaveError(true) }
         finally { saveLock.current = false; setSaving(false) }
       }
       const disabled = new Set(snapshot ? ops.disabledIds(snapshot.provider, snapshot.view) : [])
-      const windows = new Map(Object.entries(snapshot ? profileAt(snapshot.view, snapshot.provider.settingsPath).contextWindows ?? {} : {}))
       const switchesKnown = Boolean(snapshot && !settingsError)
-      const rows = new Map(catalog.map(model => [model.id, model.name]))
-      for (const id of [...disabled, ...windows.keys()]) if (!rows.has(id)) rows.set(id, id)
-      function windowField(id) {
-        const saved = String(windows.get(id) ?? '')
-        const value = windowDrafts.get(id) ?? saved
-        const tokens = value === '' ? undefined : Number(value)
-        const valid = value === '' || (/^\d+$/.test(value) && Number.isSafeInteger(tokens) && tokens > 0)
-        const locked = saving || !snapshot.writable
-        async function submit(event) {
-          event.preventDefault()
-          if (!valid || value === saved) return
-          if (await persist(current => ops.setWindow(current, id, tokens))) {
-            setSavedWindowId(id)
-            setWindowDrafts(previous => { const next = new Map(previous); next.delete(id); return next })
-          }
-        }
-        return h('form', { style: actions, onSubmit: submit },
-          h('label', { style: actions }, t('contextWindow'), h('input', {
-            type: 'text', inputMode: 'numeric', value, disabled: locked, style: { ...control, width: '12ch' },
-            'aria-label': `${t('contextWindow')} (${id})`, 'aria-invalid': !valid,
-            onChange: event => {
-              const text = event.target.value.trim()
-              setSavedWindowId(null)
-              setWindowDrafts(previous => {
-                const next = new Map(previous)
-                if (text === saved) next.delete(id)
-                else next.set(id, text)
-                return next
-              })
-              setSaveError(false)
-            },
-          })),
-          value !== saved && button(t('saveWindow'), { type: 'submit', disabled: locked || !valid }),
-          !valid && message(t('windowInvalid'), true))
-      }
+      const canToggle = switchesKnown && snapshot.writable
+      const catalogLoaded = !loading && !catalogError
+      const rows = new Map(catalog.map(model => [model.id, model]))
+      for (const id of disabled) if (!rows.has(id)) rows.set(id, { id, name: id, unavailable: true })
+      const limit = (key, tokens) => tokens === undefined ? null : h('span', { style: note }, `${t(key)}: ${tokens.toLocaleString()}`)
       return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
         h('legend', null, t('models')),
-        rows.size ? h('p', { style: note }, t('changes')) : null,
-        snapshot && !settingsError && !catalogError && !loading && catalog.length > 0 && catalog.every(model => disabled.has(model.id)) ? message(t('allOff')) : null,
-        rows.size && switchesKnown ? h('p', { style: note }, t('windowHelp')) : null,
-        ...Array.from(rows, ([id, name]) => h('div', { key: id, style: actions },
+        catalog.length > 0 && canToggle ? h('p', { style: note }, t('changes')) : null,
+        canToggle && catalogLoaded && catalog.length > 0 && catalog.every(model => disabled.has(model.id)) ? message(t('allOff')) : null,
+        ...Array.from(rows.values(), ({ id, name, contextWindow, maxOutputTokens, unavailable }) => h('div', { key: id, style: actions },
           h('label', { title: id, style: actions }, switchesKnown ? h('input', {
-            type: 'checkbox', role: 'switch', checked: !disabled.has(id), disabled: saving || !snapshot.writable,
-            onChange: event => { const enabled = event.target.checked; void persist(current => ops.setEnabled(current, id, enabled)) },
+            type: 'checkbox', role: 'switch', checked: !disabled.has(id), disabled: saving || !canToggle,
+            onChange: event => { void persist(id, event.target.checked) },
           }) : null, name, name !== id && h('code', { style: { ...note, overflowWrap: 'anywhere' } }, id)),
-          switchesKnown ? windowField(id) : null)),
-        savedWindowId && message(`${savedWindowId} · ${t('windowSaved')}`),
+          unavailable && catalogLoaded ? h('small', { style: note }, t('unavailable')) : null,
+          limit('contextWindow', contextWindow), limit('maxOutputTokens', maxOutputTokens))),
         loading ? message(t('loading')) : null,
-        !loading && !catalogError && rows.size === 0 ? message(t('empty')) : null,
+        catalogLoaded && catalog.length === 0 ? message(t('empty')) : null,
         catalogError ? message(t('loadFailed'), true) : null,
         settingsError ? message(t('settingsFailed'), true) : null,
         snapshot && !snapshot.writable ? message(t('readOnly')) : null,
@@ -600,8 +396,7 @@ window.__ModuleLoader__.load({
       return h('section', { style: stack },
         h('h3', { style: { margin: 0 } }, t('pageTitle')),
         h(Login, { ops, t, onSuccess: () => setRefreshKey(n => n + 1) }),
-        h(Models, { ops, t, refreshKey }),
-        h(ConfigEditor, { ops, t }))
+        h(Models, { ops, t, refreshKey }))
     }
     return {
       inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'],

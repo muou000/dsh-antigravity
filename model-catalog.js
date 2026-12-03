@@ -1,3 +1,30 @@
+// Context windows measured with `agy acp` 1.5.23, after selecting each ACP
+// model. Plain IDs are ACP routes, suffixed IDs are from `agy models`.
+// Reference output limits: oh-my-pi's agy 1.5.12 catalog and Claude Platform
+// specs. Orchestrator uses a preset reference value. ACP exposes no generation
+// control for setting max output tokens.
+const MODEL_LIMITS = new Map()
+function registerLimits(id, efforts, contextWindow, maxOutputTokens) {
+  const limits = Object.freeze({ contextWindow, ...(maxOutputTokens && { maxOutputTokens }) })
+  MODEL_LIMITS.set(id, limits)
+  for (const effort of efforts) MODEL_LIMITS.set(`${id}-${effort}`, limits)
+}
+
+const standardEfforts = ['low', 'medium', 'high']
+const extraEfforts = [...standardEfforts, 'xhigh']
+registerLimits('gemini-4-neon', extraEfforts, 1_048_576, 262_144)
+registerLimits('gemini-4-carbon', standardEfforts, 1_048_576, 262_144)
+registerLimits('gemini-4-hydrogen', extraEfforts, 1_048_576, 262_144)
+registerLimits('gemini-pro-orchestrator-neon', [], 1_048_576, 262_144)
+registerLimits('gemini-pro-orchestrator', [], 1_048_576, 262_144)
+registerLimits('gemini-pro-orchestrator-argon', [], 1_048_576, 262_144)
+registerLimits('claude-opus-5-5', standardEfforts, 1_000_000, 128_000)
+registerLimits('claude-sonnet-5-5', standardEfforts, 1_000_000, 128_000)
+
+export function knownModelLimits(id) {
+  return MODEL_LIMITS.get(id)
+}
+
 const EFFORT_RANK = new Map([
   ['minimal', 0],
   ['extralow', 1],
