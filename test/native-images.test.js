@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, link, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, link, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -83,4 +83,25 @@ test('assistant path alone never enables import', async t => {
   await writeFile(path, png)
   subject.observe({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: path } })
   assert.deepEqual(await subject.collect(), [])
+})
+
+test('accepts a parent path alias and rejects an aliased session directory', async t => {
+  const fixture = await mkdtemp(join(tmpdir(), 'native-image-alias-'))
+  t.after(() => rm(fixture, { recursive: true, force: true }))
+  const original = join(fixture, 'original')
+  const alias = join(fixture, 'alias')
+  const brain = join(original, 'brain')
+  const sessionId = randomUUID()
+  const dir = join(brain, sessionId)
+  await mkdir(dir, { recursive: true })
+  await symlink(original, alias, 'junction')
+  const brainRoot = join(alias, 'brain')
+  const subject = await createNativeImages({ sessionId, brainRoot })
+  observeGenerator(subject)
+  await writeFile(join(dir, 'blue.png'), png)
+  assert.equal((await subject.collect()).length, 1)
+
+  const linkedSessionId = randomUUID()
+  await symlink(dir, join(brain, linkedSessionId), 'junction')
+  await assert.rejects(createNativeImages({ sessionId: linkedSessionId, brainRoot }), /Unexpected Antigravity image artifact directory/)
 })

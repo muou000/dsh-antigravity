@@ -28,18 +28,25 @@ function isImageCall(name, args) {
 export async function createNativeImages({ sessionId, signal, brainRoot = join(homedir(), '.gemini', 'antigravity-cli', 'brain'), maxBytes = 50 * 1024 * 1024 }) {
   if (typeof sessionId !== 'string' || !uuid.test(sessionId)) throw new Error('Invalid Antigravity image session ID.')
   signal?.throwIfAborted()
-  const dir = resolve(brainRoot, sessionId)
-  async function entries() {
+  let canonicalRoot
+  async function snapshot() {
     try {
+      if (!(await lstat(brainRoot)).isDirectory()) throw new Error('Unexpected Antigravity image artifact root.')
+      const root = await realpath(brainRoot)
+      if (canonicalRoot !== undefined && relative(canonicalRoot, root) !== '') {
+        throw new Error('Antigravity image artifact root changed.')
+      }
+      canonicalRoot = root
+      const dir = resolve(root, sessionId)
       const actual = await realpath(dir)
       if (relative(dir, actual) !== '' || !(await lstat(dir)).isDirectory()) throw new Error('Unexpected Antigravity image artifact directory.')
-      return await readdir(dir, { withFileTypes: true })
+      return { dir, entries: await readdir(dir, { withFileTypes: true }) }
     } catch (error) {
-      if (error.code === 'ENOENT') return []
+      if (error.code === 'ENOENT') return { entries: [] }
       throw error
     }
   }
-  const existing = new Set((await entries()).map(entry => entry.name.toLowerCase()))
+  const existing = new Set((await snapshot()).entries.map(entry => entry.name.toLowerCase()))
   const calls = new Set()
   let completed = false
   let granted = false
@@ -67,7 +74,8 @@ export async function createNativeImages({ sessionId, signal, brainRoot = join(h
       signal?.throwIfAborted()
       if (!completed || collected) return []
       collected = true
-      for (const entry of await entries()) {
+      const { dir, entries } = await snapshot()
+      for (const entry of entries) {
         signal?.throwIfAborted()
         const mimeType = types.get(extname(entry.name).toLowerCase())
         if (!mimeType || existing.has(entry.name.toLowerCase()) || !entry.isFile()) continue
