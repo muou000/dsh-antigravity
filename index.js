@@ -8,7 +8,10 @@ import manifest from './package.json' with { type: 'json' }
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
+import { imageRequest } from './image-request.js'
+import { registerTelemetry } from './telemetry.js'
 import { createImageOutput } from './image-output.js'
+import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
@@ -45,6 +48,7 @@ export const Config = z.object({
   cwd: z.string().default(DEFAULT_CONFIG.cwd).volatile(),
   model: z.string().min(1).default(DEFAULT_CONFIG.model).volatile(),
   disabledModels: z.array(z.string()).default([]).volatile(),
+  contextWindows: z.dict(z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER)).default({}).volatile(),
   authMethod: z.string().default(DEFAULT_CONFIG.authMethod).volatile(),
   requestTimeoutMs: z.number().step(1).min(1000).max(2147483647).default(DEFAULT_CONFIG.requestTimeoutMs).volatile(),
   shutdownGraceMs: z.number().step(1).min(100).max(2147483647).default(DEFAULT_CONFIG.shutdownGraceMs).volatile(),
@@ -53,6 +57,7 @@ export const Config = z.object({
     cwd: 'Working directory used for agy models and agy acp. Blank uses the Host working directory.',
     model: 'Fallback model id used only when a request does not specify one. The built-in default aliases to the ACP session current model only when absent from the ACP catalog.',
     disabledModels: 'Model IDs disabled in Settings → Built-in plugins → Antigravity.',
+    contextWindows: 'Context window in tokens (input and output combined), keyed by exact model ID. Blank uses observed ACP capacity.',
     authMethod: 'Optional ACP authenticate method ID advertised by the server. To sign in, open Settings → Built-in plugins → Antigravity.',
     requestTimeoutMs: 'Timeout in milliseconds for ACP requests and model discovery.',
     shutdownGraceMs: 'Time in milliseconds to wait for agy to exit before terminating it.',
@@ -61,6 +66,7 @@ export const Config = z.object({
     cwd: '运行 agy models 和 agy acp 的工作目录；留空则使用 Host 工作目录。',
     model: '仅当请求未指定模型时使用的备用模型 ID。只有 ACP 目录中不存在内置默认 ID 时，才映射到 ACP 会话当前模型。',
     disabledModels: '在「设置 → 内置插件 → Antigravity」中停用的模型 ID。',
+    contextWindows: '按精确模型 ID 设置输入与输出合计的上下文窗口（token）；留空时使用 ACP 实测容量。',
     authMethod: '可选的 ACP authenticate 方法 ID，必须由服务端公布。请在「设置 → 内置插件 → Antigravity」中登录。',
     requestTimeoutMs: 'ACP 请求和模型发现的超时时间，单位为毫秒。',
     shutdownGraceMs: '等待 agy 正常退出的时间，超时后将终止进程，单位为毫秒。',
@@ -83,6 +89,9 @@ function normaliseConfig(input) {
   const cwd = unwrapConfigValue(raw.cwd)
   const model = unwrapConfigValue(raw.model)
   const disabledModels = unwrapConfigValue(raw.disabledModels)
+  const windows = unwrapConfigValue(raw.contextWindows)
+  const contextWindows = new Map(Object.entries(windows ?? {}).filter(([id, size]) =>
+    id.length > 0 && Number.isSafeInteger(size) && size > 0))
   const authMethod = unwrapConfigValue(raw.authMethod)
   const requestTimeoutMs = unwrapConfigValue(raw.requestTimeoutMs)
   const shutdownGraceMs = unwrapConfigValue(raw.shutdownGraceMs)
@@ -90,6 +99,7 @@ function normaliseConfig(input) {
     cwd: typeof cwd === 'string' ? cwd : DEFAULT_CONFIG.cwd,
     model: typeof model === 'string' && model.trim().length > 0 ? model.trim() : DEFAULT_CONFIG.model,
     disabledModels: new Set(Array.isArray(disabledModels) ? disabledModels : []),
+    contextWindows,
     authMethod: typeof authMethod === 'string' ? authMethod.trim() : DEFAULT_CONFIG.authMethod,
     requestTimeoutMs: positiveInteger(requestTimeoutMs, DEFAULT_CONFIG.requestTimeoutMs, 1000),
     shutdownGraceMs: positiveInteger(shutdownGraceMs, DEFAULT_CONFIG.shutdownGraceMs, 100),
@@ -259,28 +269,6 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
   }
   addText('Respond to the latest user message. The surrounding role sections are conversation history.')
   return content
-}
-
-// Producer-injected user-role reminders can follow the human message. Stop at
-// an assistant/tool reply so replaying history never repeats a paid generation.
-function imageRequest(options) {
-  if (options.purpose) return
-  const messages = options.messages ?? []
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]
-    if (message.role === 'assistant' || message.role === 'tool') return
-    if (message.role !== 'user' || (message.source && message.source.kind !== 'user')) continue
-    const first = message.content?.[0]
-    if (first?.type !== 'text') return
-    const match = /^(?:\/(?:image|生图)(?=\s|$)\s*|生图\s*[：:]\s*)/iu.exec(first.text.trimStart())
-    if (!match) return
-    if (message.content.some(block => block.type !== 'text')) {
-      throw new LlmError('生图指令目前接受文字描述。 Image generation requires a text-only description.', 'INVALID_IMAGE_PROMPT')
-    }
-    const description = [first.text.trimStart().slice(match[0].length), ...message.content.slice(1).map(block => block.text)].join('\n').trim()
-    if (!description) throw new LlmError('请在生图指令后描述画面，例如「生图：白底红圆」。 Add a description after /image.', 'INVALID_IMAGE_PROMPT')
-    return description
-  }
 }
 
 function resolvedCwd(config) {
@@ -684,24 +672,6 @@ function updateText(update) {
   return update?.content?.type === 'text' ? String(update.content.text ?? '') : ''
 }
 
-function usageOf(usage) {
-  if (!usage || typeof usage !== 'object') return undefined
-  const inputTokens = Number(usage.inputTokens)
-  const outputTokens = Number(usage.outputTokens)
-  const totalTokens = Number(usage.totalTokens)
-  if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
-    !Number.isSafeInteger(outputTokens) || outputTokens < 0) return undefined
-  const result = { inputTokens, outputTokens }
-  if (Number.isSafeInteger(totalTokens) && totalTokens >= 0) result.totalTokens = totalTokens
-  const reasoningTokens = Number(usage.thoughtTokens)
-  const cacheReadTokens = Number(usage.cachedReadTokens)
-  const cacheWriteTokens = Number(usage.cachedWriteTokens)
-  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0) result.reasoningTokens = reasoningTokens
-  if (Number.isSafeInteger(cacheReadTokens) && cacheReadTokens >= 0) result.cacheReadTokens = cacheReadTokens
-  if (Number.isSafeInteger(cacheWriteTokens) && cacheWriteTokens >= 0) result.cacheWriteTokens = cacheWriteTokens
-  return result
-}
-
 // Aborting a waiter must leave the shared discovery running for other calls.
 async function waitForCatalog(catalog, signal) {
   if (!signal) return catalog
@@ -758,6 +728,19 @@ class AntigravityAdapter extends LlmAdapter {
     return { id: provider, name: 'Antigravity' }
   }
 
+  observeContextWindow(state, modelId, size) {
+    if (!modelId || !Number.isSafeInteger(size) || size <= 0) return
+    // Keep samples on the catalog that opened the request. A late update from
+    // a previous account or working directory cannot repopulate a refreshed catalog.
+    state.contextWindows ??= new Map()
+    state.contextWindows.set(modelId, size)
+  }
+
+  modelContext(config, state, modelId) {
+    const contextWindow = config.contextWindows.get(modelId) ?? state.contextWindows?.get(modelId)
+    return contextWindow ? { context: { contextWindow } } : {}
+  }
+
   async listModels(provider) {
     const { models, supportsImages } = await this.catalogFor()
     const { disabledModels } = this.currentConfig()
@@ -773,6 +756,7 @@ class AntigravityAdapter extends LlmAdapter {
       provider,
       id: model,
       name: selected?.name ?? model,
+      ...this.modelContext(config, state, selected?.id ?? (model !== DEFAULT_MODEL ? model : undefined)),
       ...modelModalities(state.supportsImages),
       ...(reasoning ? { reasoning } : {}),
     }
@@ -827,9 +811,16 @@ class AntigravityAdapter extends LlmAdapter {
       const spawned = await spawnAcp(this.subprocess, callConfig, options.signal, imageArgs)
       client = spawned.client
       const updates = new AsyncQueue()
+      const readUsage = createUsageReader()
+      let context
+      let observeUsage
       client.updateHandler = params => {
-        if (params?.sessionId !== sessionId) return
+        if (!sessionId || params?.sessionId !== sessionId) return
         const update = params.update
+        if (update?.sessionUpdate === 'usage_update') {
+          observeUsage?.(update)
+          return
+        }
         if (update?.sessionUpdate === 'config_option_update') {
           const options = update.configOptions ?? update.config_options
           if (Array.isArray(options)) latestConfigOptions = options
@@ -928,6 +919,16 @@ class AntigravityAdapter extends LlmAdapter {
         configId: selectedOption.id,
         value: selectedModel,
       })
+      // ACP may announce the session's default window during creation or model selection.
+      // Attribute only notifications received after the exact model was acknowledged.
+      observeUsage = update => {
+        readUsage(update.usage)
+        const snapshot = !description && contextOf(update)
+        if (snapshot) {
+          context = snapshot
+          this.observeContextWindow?.(state, selectedModel, snapshot.size)
+        }
+      }
       const activeConfigOptions = Array.isArray(modelResult?.configOptions)
         ? modelResult.configOptions
         : Array.isArray(latestConfigOptions) ? latestConfigOptions : created?.configOptions
@@ -995,17 +996,16 @@ class AntigravityAdapter extends LlmAdapter {
         prompt: promptBlocks,
       }).then(result => {
         updates.push({ kind: 'response', result })
+        return result
       }).catch(error => {
         updates.push({ kind: 'error', error })
       })
-      void promptPromise
 
       const imageOutput = createImageOutput(this.attachments, options.signal)
       let nextIndex = 0
       let activeText
       let hasContent = false
       let imageCount = 0
-      let usage
       let response
       function endText() {
         const { index, type, text } = activeText
@@ -1028,6 +1028,9 @@ class AntigravityAdapter extends LlmAdapter {
           toolCalls = item.calls
           client.permissionHandler = undefined
           try { client.notify('session/cancel', { sessionId }) } catch {}
+          // Release the outstanding MCP request so agy can settle its prompt.
+          void bridge.close()
+          response = await settleToolPrompt(promptPromise, options.signal)
           break
         }
         if (item.kind === 'error') throw item.error
@@ -1057,11 +1060,10 @@ class AntigravityAdapter extends LlmAdapter {
             hasContent = true
             yield { type: `${type}-delta`, index: activeText.index, text: delta }
           }
-        } else if (update?.sessionUpdate === 'usage_update') {
-          usage = usageOf(update.usage)
         }
       }
 
+      observeUsage = undefined
       client.permissionHandler = undefined
       if (activeText) yield endText()
       if (nativeImages && response?.stopReason === 'end_turn' && !imageCount) {
@@ -1069,8 +1071,7 @@ class AntigravityAdapter extends LlmAdapter {
           yield imageBlock(await imageOutput.saveBytes(bytes, mimeType))
         }
       }
-      const responseUsage = usageOf(response?.usage)
-      if (responseUsage) usage = responseUsage
+      const usage = readUsage(response?.usage)
       if (usage) yield { type: 'usage', usage }
       for (const call of toolCalls ?? []) {
         if (cancelled || options.signal?.aborted) break
@@ -1089,7 +1090,9 @@ class AntigravityAdapter extends LlmAdapter {
           code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',
         } } }
       } else {
-        yield { type: 'finish', reason: finish }
+        const replayState = context && finish.kind !== 'aborted' && finish.kind !== 'error'
+          ? { response: { antigravityContext: context } } : undefined
+        yield { type: 'finish', reason: finish, ...(replayState && { replayState }) }
       }
       return
     } catch (error) {
@@ -1133,6 +1136,7 @@ export function apply(ctx, config) {
       settingsNs: ctx.fiber.entry?.options.id ?? name,
       settingsPath: [],
     }])
+    registerTelemetry(ctx)
     registerAntigravityRemote(ctx, {
       ...logins,
       models(forceRefresh) {

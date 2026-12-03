@@ -21,7 +21,7 @@ function fixture(t, nextExit) {
     },
   }
   let adapter
-  t.after(apply({ subprocess, plugin() {}, fiber: {}, llm: {
+  t.after(apply({ subprocess, plugin() {}, inject() {}, fiber: {}, llm: {
     registerAdapter(_, value) { adapter = value; return () => {} },
     registerConfigurableProviders() { return () => {} },
   } }, {}))

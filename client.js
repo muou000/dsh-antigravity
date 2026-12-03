@@ -30,6 +30,47 @@ window.__ModuleLoader__.load({
         method('cancelLogin', [attemptId], completed),
       ],
     }
+    const telemetryLocale = 'antigravity.telemetry'
+    const telemetrySlot = 'conversation.composer.dock'
+    const telemetryDictionaries = {
+      en: { scope: 'Antigravity requests in this session', usage: 'Usage reported', requests: 'requests', cache: 'Cache hit',
+        cacheHelp: 'Cached input tokens as a share of all input tokens for Antigravity requests in this session. A percentage requires cache details for every settled request, including retries.',
+        details: 'with cache details', unknown: 'unknown', estimate: 'Estimated context', snapshot: 'ACP context at turn/step', capacityUnknown: 'limit unknown', tokens: 'tokens' },
+      zh: { scope: '本会话 Antigravity 请求', usage: '用量已上报', requests: '次请求', cache: '缓存命中率',
+        cacheHelp: '本会话 Antigravity 请求中，读取缓存的输入 token 占全部输入 token 的比例。每次已结算请求（含重试）都上报缓存明细时才显示百分比。',
+        details: '次有缓存明细', unknown: '未知', estimate: '预计上下文', snapshot: 'ACP 上下文采样轮/步', capacityUnknown: '上限未知', tokens: 'token' },
+    }
+    function formatHitRate(hits, prompt) {
+      if (hits === 0) return '0%'
+      if (hits === prompt) return '100%'
+      const percent = hits / prompt * 100
+      if (percent < 0.1) return '<0.1%'
+      if (percent > 99.9) return '>99.9%'
+      return `${Number(percent.toFixed(1))}%`
+    }
+    function Telemetry({ useProjection, t }) {
+      const stats = useProjection('antigravityTelemetry')
+      const pressure = useProjection('contextPressure')
+      if (!stats) return null
+      const usage = `${t('usage')} ${stats.reported}/${stats.attempts} ${t('requests')}`
+      const hasRate = stats.detailed === stats.attempts && stats.prompt > 0
+      const ratio = hasRate ? formatHitRate(stats.hits, stats.prompt) : t('unknown')
+      const coverage = stats.detailed === stats.attempts ? '' : ` (${stats.detailed}/${stats.attempts} ${t('details')})`
+      const cache = `${t('cache')} ${ratio}${coverage}`
+      // contextPressure's latest sample can predate a route switch. Only use
+      // it after an attributed settlement establishes the current route anchor.
+      const used = stats.pressureAnchor !== null && pressure?.pressureTokens === stats.pressureAnchor
+        ? pressure.projectedTokens ?? pressure.pressureTokens : null
+      const capacity = stats.capacity
+      const fallback = (used === null || capacity === null) && stats.snapshot
+      const showEstimate = used !== null || capacity !== null || !fallback
+      const context = `${t('estimate')} ${used?.toLocaleString() ?? t('unknown')} / ${capacity?.toLocaleString() ?? t('capacityUnknown')} ${t('tokens')}`
+      const sample = fallback && `${t('snapshot')} ${fallback.turn}/${fallback.step} · ${fallback.used.toLocaleString()} / ${fallback.size.toLocaleString()} ${t('tokens')}`
+      return h('div', { style: { display: 'flex', gap: '2px 10px', flexWrap: 'wrap', fontSize: 12,
+        color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } },
+        h('span', null, `${t('scope')} · ${usage}`), h('span', { title: t('cacheHelp'), 'aria-description': t('cacheHelp') }, cache),
+        showEstimate && h('span', null, context), sample && h('span', null, sample))
+    }
     const dictionaries = {
       en: {
         login: 'Sign in with Google', starting: 'Opening Google sign-in…',
@@ -46,7 +87,10 @@ window.__ModuleLoader__.load({
         busy: 'A Google sign-in is already in progress. Finish or cancel it before starting another.',
         expired: 'This sign-in has expired. Start again to get a new authorization link.',
         models: 'Available models', loading: 'Loading models…', refresh: 'Refresh models',
-        changes: 'Changes save automatically. If you turn off your current model, choose another in the model picker. To generate an image in chat, try “/image a red circle on white”.',
+        changes: 'Model switches save automatically. If you turn off your current model, choose another in the model picker. To create an image, try “Generate an image of a cat” or “/image a cat”.',
+        contextWindow: 'Context window (tokens)', windowHelp: 'Enter the model’s total input and output capacity in tokens. Clear the field and save to remove an override.',
+        saveWindow: 'Save limit', windowSaved: 'Window setting saved. It takes effect on the next request to this model.',
+        windowInvalid: 'Enter a positive whole number of tokens, or leave the field blank.',
         allOff: 'All Antigravity models are off. Turn one on to use it in the model picker.',
         empty: 'Antigravity did not return any models.', loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
@@ -81,7 +125,10 @@ window.__ModuleLoader__.load({
         busy: '已有 Google 登录正在进行。请先完成或取消该登录，再重新开始。',
         expired: '本次登录已过期。请重新登录，获取新的授权链接。',
         models: '可用模型', loading: '正在加载模型…', refresh: '刷新模型',
-        changes: '更改会自动保存。关闭当前模型后，请在模型选择器中改选其他模型。在对话中输入「生图：白底红圆」可生成图片。',
+        changes: '模型开关会自动保存。关闭当前模型后，请在模型选择器中改选其他模型。要生成图片，可以说「帮我生成一张猫咪图片」或输入「生图：一只猫咪」。',
+        contextWindow: '上下文窗口（token）', windowHelp: '填写模型支持的输入与输出 token 总容量。清空并保存可移除该模型的手动设置。',
+        saveWindow: '保存上限', windowSaved: '窗口设置已保存，将从该模型的下一次请求生效。',
+        windowInvalid: '请填写正整数 token 数，或将输入框留空。',
         allOff: '所有 Antigravity 模型均已关闭。开启一个模型后，即可在模型选择器中使用。',
         empty: 'Antigravity 未返回任何模型。', loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
@@ -134,24 +181,40 @@ window.__ModuleLoader__.load({
         const profile = provider.settingsPath.reduce((value, key) => value?.[key], view.value)
         return profile?.disabledModels ?? []
       }
-      async function setEnabled(snapshot, id, enabled) {
+      async function updateSetting(snapshot, makeOperation) {
         const { provider } = snapshot
-        // Reapply only this switch if someone else wrote the namespace first.
         for (let attempt = 0; ; attempt++) {
           if (!snapshot.writable) throw new Error('settings/read-only')
-          const disabled = new Set(disabledIds(provider, snapshot.view))
-          if (disabled.has(id) === !enabled) return snapshot
-          if (enabled) disabled.delete(id)
-          else disabled.add(id)
-          const op = { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
+          const op = makeOperation(snapshot.view)
+          if (!op) return snapshot
           const result = await settings.mutate(provider.settingsNs, [op], snapshot.view.revision)
           if (result.ok) return { provider, writable: true, view: result.value }
           if (result.error.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error.code)
           snapshot = await readSettings(provider)
         }
       }
+      function setEnabled(snapshot, id, enabled) {
+        const { provider } = snapshot
+        return updateSetting(snapshot, view => {
+          const disabled = new Set(disabledIds(provider, view))
+          if (disabled.has(id) === !enabled) return
+          if (enabled) disabled.delete(id)
+          else disabled.add(id)
+          return { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
+        })
+      }
+      function setWindow(snapshot, id, tokens) {
+        const { settingsPath } = snapshot.provider
+        return updateSetting(snapshot, view => {
+          const windows = new Map(Object.entries(profileAt(view, settingsPath).contextWindows ?? {}))
+          if (windows.get(id) === tokens) return
+          if (tokens === undefined) windows.delete(id)
+          else windows.set(id, tokens)
+          return { op: 'set', path: [...settingsPath, 'contextWindows'], value: Object.fromEntries(windows) }
+        })
+      }
       return {
-        readSettings, disabledIds, setEnabled,
+        readSettings, disabledIds, setEnabled, setWindow,
         models: async (refresh = false) => unwrap(await api.models(refresh)),
         mutate: (namespace, operations, revision) => settings.mutate(namespace, operations, revision),
         watchSettings: refresh => ctx.remote.$on('settings/document-updated', refresh),
@@ -427,6 +490,8 @@ window.__ModuleLoader__.load({
       const [catalogError, setCatalogError] = useState(false)
       const [settingsError, setSettingsError] = useState(false)
       const [saveError, setSaveError] = useState(false)
+      const [windowDrafts, setWindowDrafts] = useState(() => new Map())
+      const [savedWindowId, setSavedWindowId] = useState(null)
       const [refreshCount, setRefreshCount] = useState(0)
       const saveLock = useRef(false)
       const lastManualRefresh = useRef(0)
@@ -458,27 +523,68 @@ window.__ModuleLoader__.load({
           .finally(() => { if (live) setLoading(false) })
         return () => { live = false }
       }, [ops, refreshCount, refreshKey])
-      async function toggle(id, enabled) {
-        if (saveLock.current || !snapshot?.writable || settingsError) return
+      async function persist(change) {
+        if (saveLock.current || !snapshot?.writable || settingsError) return false
         saveLock.current = true
         setSaving(true)
         setSaveError(false)
         try {
-          const next = await ops.setEnabled(snapshot, id, enabled)
+          const next = await change(snapshot)
           setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
-        } catch { setSaveError(true) }
+          return true
+        } catch { setSaveError(true); return false }
         finally { saveLock.current = false; setSaving(false) }
       }
       const disabled = new Set(snapshot ? ops.disabledIds(snapshot.provider, snapshot.view) : [])
+      const windows = new Map(Object.entries(snapshot ? profileAt(snapshot.view, snapshot.provider.settingsPath).contextWindows ?? {} : {}))
       const switchesKnown = Boolean(snapshot && !settingsError)
       const rows = new Map(catalog.map(model => [model.id, model.name]))
-      for (const id of disabled) if (!rows.has(id)) rows.set(id, id)
+      for (const id of [...disabled, ...windows.keys()]) if (!rows.has(id)) rows.set(id, id)
+      function windowField(id) {
+        const saved = String(windows.get(id) ?? '')
+        const value = windowDrafts.get(id) ?? saved
+        const tokens = value === '' ? undefined : Number(value)
+        const valid = value === '' || (/^\d+$/.test(value) && Number.isSafeInteger(tokens) && tokens > 0)
+        const locked = saving || !snapshot.writable
+        async function submit(event) {
+          event.preventDefault()
+          if (!valid || value === saved) return
+          if (await persist(current => ops.setWindow(current, id, tokens))) {
+            setSavedWindowId(id)
+            setWindowDrafts(previous => { const next = new Map(previous); next.delete(id); return next })
+          }
+        }
+        return h('form', { style: actions, onSubmit: submit },
+          h('label', { style: actions }, t('contextWindow'), h('input', {
+            type: 'text', inputMode: 'numeric', value, disabled: locked, style: { ...control, width: '12ch' },
+            'aria-label': `${t('contextWindow')} (${id})`, 'aria-invalid': !valid,
+            onChange: event => {
+              const text = event.target.value.trim()
+              setSavedWindowId(null)
+              setWindowDrafts(previous => {
+                const next = new Map(previous)
+                if (text === saved) next.delete(id)
+                else next.set(id, text)
+                return next
+              })
+              setSaveError(false)
+            },
+          })),
+          value !== saved && button(t('saveWindow'), { type: 'submit', disabled: locked || !valid }),
+          !valid && message(t('windowInvalid'), true))
+      }
       return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
         h('legend', null, t('models')),
         rows.size ? h('p', { style: note }, t('changes')) : null,
         snapshot && !settingsError && !catalogError && !loading && catalog.length > 0 && catalog.every(model => disabled.has(model.id)) ? message(t('allOff')) : null,
-        ...Array.from(rows, ([id, name]) => h('label', { key: id, title: id, style: actions },
-          switchesKnown ? h('input', { type: 'checkbox', role: 'switch', checked: !disabled.has(id), disabled: saving || !snapshot.writable, onChange: e => { void toggle(id, e.target.checked) } }) : null, name)),
+        rows.size && switchesKnown ? h('p', { style: note }, t('windowHelp')) : null,
+        ...Array.from(rows, ([id, name]) => h('div', { key: id, style: actions },
+          h('label', { title: id, style: actions }, switchesKnown ? h('input', {
+            type: 'checkbox', role: 'switch', checked: !disabled.has(id), disabled: saving || !snapshot.writable,
+            onChange: event => { const enabled = event.target.checked; void persist(current => ops.setEnabled(current, id, enabled)) },
+          }) : null, name, name !== id && h('code', { style: { ...note, overflowWrap: 'anywhere' } }, id)),
+          switchesKnown ? windowField(id) : null)),
+        savedWindowId && message(`${savedWindowId} · ${t('windowSaved')}`),
         loading ? message(t('loading')) : null,
         !loading && !catalogError && rows.size === 0 ? message(t('empty')) : null,
         catalogError ? message(t('loadFailed'), true) : null,
@@ -500,6 +606,10 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'],
       async apply(ctx) {
+        ctx.effect(() => ctx.locale.register(telemetryLocale, telemetryDictionaries), 'Antigravity telemetry translations')
+        ctx.slots.inject(telemetrySlot, () => ctx.slots.register({
+          name: telemetrySlot, id: 'antigravity-telemetry', locale: telemetryLocale, order: 30,
+        }, Telemetry))
         ctx.effect(() => ctx.locale.register(locale, dictionaries), 'Antigravity settings translations')
         // Both the mount and the child fiber are owned by this plugin. Requiring
         // the namespace on the parent would prevent the mount from ever running.

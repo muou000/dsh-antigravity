@@ -15,6 +15,7 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
     attachments,
     // The Remote contract is tested separately with a real Cordis scope.
     plugin() {},
+    inject() {}, // Optional session projections are tested in telemetry.test.js.
     fiber: { entry: { options: { id: 'muou000/dsh-antigravity' } } },
     llm: {
       registerAdapter(providers, adapter) {
@@ -215,6 +216,33 @@ test('loads the model catalog once when the plugin is applied', async () => {
   assert.equal(subprocess.counts.spawn, 1)
   assert.equal(subprocess.counts.resolveExecutable, 1)
   cleanup()
+})
+
+test('context windows follow the exact selected model and the current catalog', async t => {
+  const route = 'antigravity'
+  const model = 'gemini-4-neon'
+  const alias = 'gemini-4-neon-high'
+  const config = Config({ contextWindows: { 'claude-4-opus': 64000 } })
+  const subprocess = acpSubprocess({ onPrompt({ sessionId }, peer) {
+    peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1200, size: 32768 } })
+  } })
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter(value) { adapter = value } })
+  t.after(apply(ctx, config))
+  const prepare = async id => (await adapter.prepareCall(route, id)).model.context?.contextWindow
+  assert.equal(await prepare(alias), undefined)
+  assert.equal(await prepare('claude-4-opus'), 64000)
+  const stream = await turn(adapter, { model: alias })
+  assert.ok(!stream.some(chunk => chunk.type === 'usage'))
+  assert.equal(await prepare(alias), 32768)
+  assert.equal(await prepare(model), 32768)
+  assert.equal(await prepare('claude-4-opus'), 64000)
+  config.contextWindows = { [model]: 16000 }
+  assert.equal(await prepare(alias), 16000)
+  config.contextWindows = {}
+  assert.equal(await prepare(alias), 32768)
+  adapter.refreshCatalog()
+  assert.equal(await prepare(alias), undefined)
 })
 
 test('a 20-model catalog serves the default call without probing other models and shares selected-model probes', async t => {
@@ -745,6 +773,64 @@ for (const [label, stopReason, output, kind, code] of [
   assert.equal(finish.reason.failure?.code, code)
 })
 
+test('separate selected-route occupancy from billing and keep the last valid billing sample', async t => {
+  const windows = []
+  let turnIndex = 0
+  const adapter = registerFixture(t, {
+    onSelect({ sessionId }, peer) {
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1, size: 100 } })
+    },
+    onPrompt({ sessionId }, peer) {
+      const usageUpdate = fields => peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', ...fields } })
+      if (turnIndex++ === 0) usageUpdate({ usage: { inputTokens: 40, outputTokens: 3, totalTokens: 43, cachedReadTokens: 30 } })
+      usageUpdate({ used: 17, size: 1000 })
+      usageUpdate({ used: null, size: 5000, usage: { inputTokens: null, outputTokens: 1 } })
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } })
+      return { stopReason: 'end_turn', usage: { inputTokens: -1, outputTokens: 1 } }
+    },
+  })
+  adapter.observeContextWindow = (state, model, size) => {
+    assert.ok(state.models.some(m => m.id === model))
+    windows.push([model, size])
+  }
+  for (const billed of [true, false]) {
+    const chunks = await turn(adapter)
+    assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage'), billed ? [{ type: 'usage', usage: {
+      inputTokens: 10, outputTokens: 3, totalTokens: 43, cacheReadTokens: 30,
+    } }] : [])
+    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' }, replayState: {
+      response: { antigravityContext: { used: 17, size: 1000 } },
+    } })
+  }
+  assert.deepEqual(windows, [['gemini-4-neon', 1000], ['gemini-4-neon', 1000]])
+})
+
+test('retain valid usage and context delivered during cancellation of an accepted MCP call', { timeout: 5000 }, async t => {
+  const cancelled = Promise.withResolvers()
+  let endpoint, pendingCall
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    async onPrompt({ sessionId }, peer) {
+      pendingCall = mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 7 } }).catch(() => {})
+      await Promise.all([cancelled.promise, pendingCall])
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 81, size: 512 } })
+      return { stopReason: 'cancelled', usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80, cachedReadTokens: 40 } }
+    },
+    onCancel() { cancelled.resolve() },
+  })
+  const chunks = await turn(adapter, { tools: [marker] })
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage'), [{ type: 'usage', usage: {
+    inputTokens: 20, cacheReadTokens: 40, outputTokens: 20, totalTokens: 80,
+  } }])
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block.name), [marker.name])
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' }, replayState: {
+    response: { antigravityContext: { used: 81, size: 512 } },
+  } })
+  await pendingCall
+})
+
 test('ACP notifications and tool-shaped text remain display content', async t => {
   let endpoint
   const fakeCall = JSON.stringify({ name: marker.name, arguments: { position: 12 } })
@@ -845,6 +931,27 @@ for (const kind of ['image-only', 'mixed', 'resource-only']) test(`assembles dur
   const image = { type: 'image', attachment: savedImage }
   assert.deepEqual(assembler.blocks(), mixed ? [{ type: 'text', text: 'before' }, image, { type: 'text', text: 'after' }] : [image])
   assert.ok(!JSON.stringify(stream).includes(pngData))
+})
+
+test('the standalone cat request generates one durable image without workspace tool discovery', async t => {
+  let prompts = 0
+  const adapter = registerFixture(t, {
+    sessionId: '6f6f9247-a023-419e-9477-870573d89db2',
+    onSessionNew({ mcpServers }) { assert.deepEqual(mcpServers, []) },
+    onPrompt({ sessionId, prompt }, peer) {
+      prompts++
+      assert.equal(prompt.length, 1)
+      assert.match(prompt[0].text, /native generate_image tool/)
+      assert.match(prompt[0].text, /猫咪/)
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: png } })
+      return { stopReason: 'end_turn' }
+    },
+  }, imageStore)
+  const messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我生成一张猫咪图片' }] }]
+  const chunks = await turn(adapter, { messages, tools: [marker] })
+  assert.equal(prompts, 1)
+  assert.deepEqual(chunks.filter(item => item.type === 'block-end').map(item => item.block), [{ type: 'image', attachment: savedImage }])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
 })
 
 test('explicit image mode isolates the prompt and reports a missing artifact', async t => {

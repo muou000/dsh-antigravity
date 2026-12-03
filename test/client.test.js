@@ -88,7 +88,8 @@ async function loadPlugin(react) {
 
 async function mount(t, { api = {}, settings = {}, providers = [provider], inspectMount } = {}) {
   const { react, component } = hookFixture()
-  let entry, dictionary, dynamicInject
+  let entry, telemetryEntry, dictionary, dynamicInject
+  const locales = new Map()
   const plugin = await loadPlugin(react)
   const events = []
   const context = {
@@ -120,10 +121,16 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
         async dispose() {},
       }
     },
-    locale: { register(_ns, dict) { dictionary = dict.en }, bind: () => key => dictionary[key] },
+    locale: {
+      register(ns, dict) { locales.set(ns, dict); if (ns === 'antigravity.settings') dictionary = dict.en },
+      bind: ns => key => locales.get(ns).en[key],
+    },
     slots: {
       inject: (_slot, register) => register(),
-      register(options, fn) { events.push('register'); entry = { options, fn } },
+      register(options, fn) {
+        if (options.name === 'conversation.composer.dock') telemetryEntry = { options, fn }
+        else { events.push('register'); entry = { options, fn } }
+      },
     },
   }
   await plugin.apply(context)
@@ -131,7 +138,12 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
   assert.equal(entry.options.id, 'antigravity')
   const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
-  return { events, inject: plugin.inject, dynamicInject, text: dictionary, section(name) {
+  return { events, inject: plugin.inject, dynamicInject, text: dictionary,
+    telemetry(stats, pressure, lang = 'en') {
+      assert.equal(telemetryEntry.options.id, 'antigravity-telemetry')
+      const values = { antigravityTelemetry: stats, contextPressure: pressure }
+      return telemetryEntry.fn({ t: key => locales.get(telemetryEntry.options.locale)[lang][key], useProjection: key => values[key] })
+    }, section(name) {
     const el = one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
     const child = component(el.type, el.props)
     t.after(() => child.close())
@@ -344,6 +356,47 @@ test('does not write runtime settings when nothing changed', async t => {
   assert.ok(hasText(editor.render(), text.configSaved))
 })
 
+test('composer telemetry distinguishes partial billing, unknown capacity, and measured zero cache hits', async t => {
+  const { telemetry } = await mount(t)
+  assert.equal(telemetry(null, { projectedTokens: 9 }), null)
+  const stats = { reported: 1, attempts: 5, detailed: 1, hits: 0, prompt: 56976, capacity: null, pressureAnchor: 56976 }
+  const pressure = { projectedTokens: 57329, pressureTokens: 56976 }
+  const partial = telemetry(stats, pressure, 'zh')
+  assert.ok(hasText(partial, '本会话 Antigravity 请求 · 用量已上报 1/5 次请求'))
+  const cache = one(partial, node => node.children.includes('缓存命中率 未知 (1/5 次有缓存明细)'))
+  assert.match(cache.props.title, /本会话 Antigravity 请求中/)
+  assert.equal(cache.props.title, cache.props['aria-description'])
+  assert.ok(hasText(partial, `预计上下文 ${(57329).toLocaleString()} / 上限未知 token`))
+  const full = { ...stats, reported: 5, detailed: 5, capacity: 100000 }
+  for (const [hits, expected] of [[0, '0%'], [1, '<0.1%'], [10, '0.1%'], [9990, '99.9%'], [9999, '>99.9%'], [10000, '100%']]) {
+    assert.ok(hasText(telemetry({ ...full, hits, prompt: 10000 }, pressure), `Cache hit ${expected}`))
+  }
+  assert.ok(hasText(telemetry({ ...full, prompt: 10, hits: 3 }, pressure), 'Cache hit 30%'))
+  assert.ok(hasText(telemetry({ ...full, prompt: 0 }, pressure), 'Cache hit unknown'))
+  assert.ok(hasText(telemetry(full, pressure), `Estimated context ${(57329).toLocaleString()} / ${(100000).toLocaleString()} tokens`))
+})
+
+test('composer telemetry keeps each ACP pair and its origin together across route changes', async t => {
+  const { telemetry } = await mount(t)
+  const stats = { reported: 0, attempts: 1, detailed: 0, hits: 0, prompt: 0, capacity: 256, pressureAnchor: null }
+  const prior = { projectedTokens: 20, pressureTokens: 12, contextWindow: 900 }
+  assert.ok(hasText(telemetry(stats, prior), 'Estimated context unknown / 256 tokens'))
+  const snapshot = { used: 50, size: 100, turn: 2, step: 1 }
+  const sampleText = 'ACP context at turn/step 2/1 · 50 / 100 tokens'
+  const manualLimit = telemetry({ ...stats, snapshot }, prior)
+  assert.ok(hasText(manualLimit, 'Estimated context unknown / 256 tokens'))
+  assert.ok(hasText(manualLimit, sampleText))
+  const onlyEstimate = telemetry({ ...stats, capacity: null, pressureAnchor: 12, snapshot }, prior)
+  assert.ok(hasText(onlyEstimate, 'Estimated context 20 / limit unknown tokens'))
+  assert.ok(hasText(onlyEstimate, sampleText))
+  const empty = 'Estimated context unknown / limit unknown tokens'
+  const onlySnapshot = telemetry({ ...stats, capacity: null, snapshot }, undefined)
+  assert.ok(hasText(onlySnapshot, sampleText))
+  assert.ok(!hasText(onlySnapshot, empty))
+  assert.ok(hasText(telemetry({ ...stats, capacity: null }, undefined), empty))
+  assert.ok(!hasText(telemetry({ ...stats, pressureAnchor: 12, snapshot }, prior), sampleText))
+})
+
 test('awaits remote mount before binding or registering the tab', async t => {
   const { events } = await mount(t)
   assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the tab')
@@ -378,9 +431,9 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
   for (let attempt = 1; attempt <= 2; attempt++) {
     assert.equal(ctx.get('remote.antigravity'), undefined)
     const fiber = await ctx.plugin(plugin)
-    assert.equal(registrations.length, attempt)
-    assert.equal(registrations.at(-1).name, 'settings.plugins.tab')
-    assert.equal(registrations.at(-1).id, 'antigravity')
+    assert.deepEqual(registrations.slice((attempt - 1) * 2).map(item => [item.name, item.id]), [
+      ['conversation.composer.dock', 'antigravity-telemetry'], ['settings.plugins.tab', 'antigravity'],
+    ])
     assert.equal(typeof ctx.get('remote.antigravity').models, 'function')
     await fiber.dispose()
     assert.equal(ctx.get('remote.antigravity'), undefined)
@@ -436,6 +489,72 @@ test('first settings read failure hides switches; refresh reveals the saved valu
   assert.equal(reads, 2)
   assert.ok(!hasText(tree, text.settingsFailed))
   assert.deepEqual(switches(tree).map(e => e.props.checked), [true, false])
+})
+
+const windowInput = (tree, text, id) => one(tree, e => e.props['aria-label'] === `${text.contextWindow} (${id})`)
+const submitWindow = (tree, text, id) => one(tree, e => e.type === 'form' &&
+  elements(e, child => child.props['aria-label'] === `${text.contextWindow} (${id})`).length > 0).props.onSubmit({ preventDefault() {} })
+
+test('saves and clears an exact model window at the Host settings path, merging concurrent changes', async t => {
+  const address = { ...provider, settingsPath: ['profiles', 'work'] }
+  let revision = 1
+  const profile = { cwd: 'keep', disabledModels: ['b'], contextWindows: { 'a-other': 111 } }
+  const current = () => ({ ns: address.settingsNs, revision, value: { profiles: { work: structuredClone(profile) } } })
+  const writes = []
+  const { section, text } = await mount(t, { providers: [address], api: { models: async () => ok(catalog) }, settings: {
+    describe: async () => ok({ writable: true, namespaces: [current()] }),
+    async mutate(ns, [op], expectedRevision) {
+      assert.equal(ns, address.settingsNs)
+      assert.deepEqual(Array.from(op.path), ['profiles', 'work', 'contextWindows'])
+      writes.push(expectedRevision)
+      if (expectedRevision !== revision) return fail('settings/conflict')
+      profile.contextWindows = { ...op.value }
+      revision++
+      return ok(current())
+    },
+  } })
+  const models = section('Models')
+  let tree = await models.settle()
+  assert.ok(hasText(tree, 'Model A'))
+  assert.ok(one(tree, e => e.type === 'code' && e.children.includes('a')))
+  assert.equal(elements(tree, e => e.type === 'code' && e.children.includes('a-other')).length, 0)
+  assert.equal(windowInput(tree, text, 'a-other').props.value, '111')
+  assert.equal(windowInput(tree, text, 'a').props.value, '')
+  windowInput(tree, text, 'a').props.onChange({ target: { value: '131072' } })
+  profile.contextWindows['a-other'] = 222
+  revision++
+  await submitWindow(models.render(), text, 'a')
+  tree = models.render()
+  assert.equal(windowInput(tree, text, 'a').props.value, '131072')
+  assert.equal(windowInput(tree, text, 'a-other').props.value, '222')
+  const savedText = `a · ${text.windowSaved}`
+  assert.ok(hasText(tree, savedText))
+  windowInput(tree, text, 'a').props.onChange({ target: { value: '' } })
+  assert.ok(!hasText(models.render(), savedText))
+  await submitWindow(models.render(), text, 'a')
+  assert.ok(hasText(models.render(), savedText))
+  assert.deepEqual(profile, { cwd: 'keep', disabledModels: ['b'], contextWindows: { 'a-other': 222 } })
+  assert.deepEqual(writes, [1, 2, 3])
+})
+
+test('validates context window drafts and respects read-only settings', async t => {
+  const { section, text } = await mount(t, { api: { models: async () => ok(catalog) }, settings: {
+    describe: async () => settingsView(1, []), mutate: async () => assert.fail('invalid value was submitted'),
+  } })
+  const models = section('Models')
+  let tree = await models.settle()
+  for (const value of ['0', '-2', '0.5', '1e4', '9007199254740992', 'abc']) {
+    windowInput(tree, text, 'a').props.onChange({ target: { value } })
+    tree = models.render()
+    assert.ok(windowInput(tree, text, 'a').props['aria-invalid'])
+    assert.ok(button(tree, text.saveWindow).props.disabled)
+    await submitWindow(tree, text, 'a')
+    assert.ok(hasText(tree, text.windowInvalid))
+  }
+  const readOnly = await mount(t, { api: { models: async () => ok(catalog) }, settings: {
+    describe: async () => ok({ writable: false, namespaces: [view(2, [])] }),
+  } })
+  assert.ok(windowInput(await readOnly.section('Models').settle(), readOnly.text, 'a').props.disabled)
 })
 
 test('disabling the last model retries a revision conflict and keeps a switch for recovery', async t => {
