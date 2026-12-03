@@ -13,13 +13,26 @@ const parameter = (name, codec) => ({ name, source: 'json', codec, strictCodec: 
 const id = parameter('id', codec('attemptId', z.uuidv4()))
 const result = codec('completed', z.literal(true))
 const method = (parameters, result) => ({ service, invocation: { kind: 'direct' }, parameters, result })
+const status = codec('status', z.strictObject({
+  cli: z.enum(['ready', 'missing', 'failed']),
+  version: z.string().optional(),
+  catalog: z.enum(['acp', 'cli', 'auth', 'unavailable', 'unknown']),
+  quota: z.strictObject({
+    state: z.enum(['available', 'auth', 'unsupported', 'unavailable']),
+    updatedAt: z.int().positive().optional(),
+    groups: z.array(z.strictObject({
+      name: z.string(),
+      windows: z.array(z.strictObject({
+        label: z.string(), remainingPercent: z.number().min(0).max(100).optional(), resetAt: z.int().positive().optional(),
+      })),
+    })),
+  }),
+}))
+const refresh = parameter('refresh', codec('refresh', z.boolean()))
 const remote = createTypertRemoteInfo({ package: packageName, methods: {
   'antigravity/settingsNamespace': method([], codec('settingsNamespace', z.string().min(1))),
-  'antigravity/models': method([parameter('refresh', codec('refresh', z.boolean()))],
-    codec('models', z.array(z.strictObject({
-      id: z.string(), name: z.string(),
-      contextWindow: z.int().positive().optional(), maxOutputTokens: z.int().positive().optional(),
-    })))),
+  'antigravity/models': method([refresh], codec('models', z.array(z.strictObject({ id: z.string(), name: z.string() })))),
+  'antigravity/status': method([refresh], status),
   'antigravity/beginLogin': method([id], codec('login', z.strictObject({
     id: z.uuidv4(), url: z.url({ protocol: /^https$/ }), expiresAt: z.int().positive(),
   }))),
@@ -54,8 +67,12 @@ async function call(ctx, operation, fallback) {
     if (error instanceof AgyLoginError && loginErrors.has(error.code)) {
       throw new RemoteError(`antigravity/${error.code.toLowerCase().replaceAll('_', '-')}`, loginErrors.get(error.code), {})
     }
-    const message = fallback === 'models-failed' ? 'Could not load the model catalog.'
-      : fallback === 'settings-unavailable' ? 'Could not locate Antigravity settings.' : 'Sign-in failed.'
+    const messages = {
+      'models-failed': 'Could not load the model catalog.',
+      'status-failed': 'Could not load Antigravity status.',
+      'settings-unavailable': 'Could not locate Antigravity settings.',
+    }
+    const message = messages[fallback] ?? 'Sign-in failed.'
     throw new RemoteError(`antigravity/${fallback}`, message, {})
   }
 }
@@ -70,6 +87,7 @@ export function registerAntigravityRemote(ctx, operations) {
       }, 'settings-unavailable')
     }
     models(refresh) { return call(this.ctx, () => operations.models(refresh), 'models-failed') }
+    status(refresh) { return call(this.ctx, () => operations.status(refresh), 'status-failed') }
     beginLogin(id) { return call(this.ctx, peer => operations.beginLogin(peer.id, id, peer.signal), 'login-failed') }
     submitLogin(id, value) { return call(this.ctx, peer => operations.submitLogin(peer.id, id, value), 'login-failed') }
     cancelLogin(id) { return call(this.ctx, peer => operations.cancelLogin(peer.id, id), 'login-failed') }

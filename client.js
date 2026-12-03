@@ -25,8 +25,24 @@ window.__ModuleLoader__.load({
         method('settingsNamespace', [], codec('settingsNamespace', z.string().min(1))),
         method('models', [parameter('refresh', codec('refresh', z.boolean()))], codec('models', z.array(z.strictObject({
           id: z.string(), name: z.string(),
-          contextWindow: z.int().positive().optional(), maxOutputTokens: z.int().positive().optional(),
         })))),
+        method('status', [parameter('refresh', codec('refresh', z.boolean()))], codec('status', z.strictObject({
+          cli: z.enum(['ready', 'missing', 'failed']),
+          version: z.string().optional(),
+          catalog: z.enum(['acp', 'cli', 'auth', 'unavailable', 'unknown']),
+          quota: z.strictObject({
+            state: z.enum(['available', 'auth', 'unsupported', 'unavailable']),
+            updatedAt: z.int().positive().optional(),
+            groups: z.array(z.strictObject({
+              name: z.string(),
+              windows: z.array(z.strictObject({
+                label: z.string(),
+                remainingPercent: z.number().min(0).max(100).optional(),
+                resetAt: z.int().positive().optional(),
+              })),
+            })),
+          }),
+        }))),
         method('beginLogin', [attemptId], codec('login', z.strictObject({
           id: z.uuidv4(), url: z.url({ protocol: /^https$/ }), expiresAt: z.int().positive(),
         }))),
@@ -50,18 +66,27 @@ window.__ModuleLoader__.load({
         invalidCode: 'Paste the code or the full callback URL from this sign-in, then try again.',
         busy: 'A Google sign-in is already in progress. Finish or cancel it before starting another.',
         expired: 'This sign-in has expired. Start again to get a new authorization link.',
-        models: 'Available models', loading: 'Loading models…', settingsLoading: 'Reading model settings…', refresh: 'Refresh models',
-        changes: 'Switches save automatically. If you disable your current model, choose another in the model picker.',
-        contextWindow: 'Context window', maxOutputTokens: 'Max output (ref.)', tokens: 'tokens',
+        models: 'Subagent models', loading: 'Loading models…', settingsLoading: 'Reading model settings…', refresh: 'Refresh models',
+        changes: 'Switches save automatically. The subagent uses the current Antigravity model if enabled, or the first enabled model in the list.',
+        quota: 'Account quota', quotaRefresh: 'Refresh quota', quotaLoading: 'Checking account quota…',
+        quotaAuth: 'Sign in with Google to see account quota.', quotaUnsupported: 'This agy installation does not report account quota.',
+        quotaUnavailable: 'Account quota is temporarily unavailable.', quotaEmpty: 'Antigravity did not return any quota windows.',
+        statusFailed: 'Could not read Antigravity status. Refresh to try again.', quotaUpdated: 'Last successful update',
+        quotaFiveHour: '5-hour quota', quotaWeekly: 'Weekly quota', quotaRemaining: '{percent} remaining',
+        quotaRemainingUnknown: 'Remaining quota unknown', quotaReset: 'Resets', quotaResetUnknown: 'Reset time unknown',
+        diagnostics: 'Connection diagnostics', diagnosticCli: 'agy CLI', diagnosticCatalog: 'Model catalog',
+        cliReady: 'Ready', cliMissing: 'Not found on the Host PATH', cliFailed: 'Could not run on the Host',
+        catalogAcp: 'ACP', catalogCli: 'agy models (fallback)', catalogAuth: 'Sign-in required',
+        catalogUnavailable: 'Unavailable', statusUnknown: 'Unknown', formatLocale: 'en',
         enabledCount: '{enabled} of {total} enabled',
-        allOff: 'All Antigravity models are off. Turn one on to use it in the model picker.',
+        allOff: 'Enable at least one model for the Antigravity subagent.',
         empty: 'Antigravity did not return any models.', unavailable: 'Not in the current catalog',
         loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
         refreshFailed: 'Could not refresh the model list. Showing the last loaded list.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
         saveFailed: 'Could not save this switch. Refresh and try again.', saving: 'Saving…',
         tab: 'Antigravity', pageTitle: 'Antigravity settings',
-        imageTitle: 'Image generation', imageTip: 'Type “/image a cat” in an Antigravity chat.',
+        agentTipBefore: 'In a DSH conversation, ask “Use the Antigravity subagent to summarize the attached notes in three bullets.” You can also ask DSH to call ', agentTipAfter: '.',
       },
       zh: {
         account: 'Google 账号', accountHelp: '通过 Google 为此主机上的 Antigravity 授权。',
@@ -78,18 +103,27 @@ window.__ModuleLoader__.load({
         invalidCode: '请粘贴本次登录返回的授权码或完整回调地址，然后重试。',
         busy: '已有 Google 登录正在进行。请先完成或取消该登录，再重新开始。',
         expired: '本次登录已过期。请重新登录，获取新的授权链接。',
-        models: '可用模型', loading: '正在加载模型…', settingsLoading: '正在读取模型设置…', refresh: '刷新模型',
-        changes: '开关自动保存。关闭当前模型后，请在模型选择器中改选其他模型。',
-        contextWindow: '上下文窗口', maxOutputTokens: '参考最大输出', tokens: 'token',
+        models: '子代理模型', loading: '正在加载模型…', settingsLoading: '正在读取模型设置…', refresh: '刷新模型',
+        changes: '开关自动保存。子代理优先使用 Antigravity 当前模型，若该模型已关闭，则使用列表中第一个已启用的模型。',
+        quota: '账户额度', quotaRefresh: '刷新额度', quotaLoading: '正在查询账户额度…',
+        quotaAuth: '使用 Google 登录后可查看账户额度。', quotaUnsupported: '当前安装的 agy 不提供账户额度。',
+        quotaUnavailable: '账户额度暂时无法获取。', quotaEmpty: 'Antigravity 未返回任何额度周期。',
+        statusFailed: '无法获取 Antigravity 状态，请刷新后重试。', quotaUpdated: '最近成功更新',
+        quotaFiveHour: '5 小时额度', quotaWeekly: '每周额度', quotaRemaining: '剩余 {percent}',
+        quotaRemainingUnknown: '剩余额度未知', quotaReset: '重置时间', quotaResetUnknown: '重置时间未知',
+        diagnostics: '连接诊断', diagnosticCli: 'agy CLI', diagnosticCatalog: '模型目录',
+        cliReady: '就绪', cliMissing: 'Host PATH 中未找到', cliFailed: '无法在 Host 上运行',
+        catalogAcp: 'ACP', catalogCli: 'agy models（回退）', catalogAuth: '需要登录',
+        catalogUnavailable: '不可用', statusUnknown: '未知', formatLocale: 'zh-CN',
         enabledCount: '已启用 {enabled} / {total}',
-        allOff: '所有 Antigravity 模型均已关闭。开启一个模型后，即可在模型选择器中使用。',
+        allOff: '请至少开启一个模型供 Antigravity 子代理使用。',
         empty: 'Antigravity 未返回任何模型。', unavailable: '当前目录不可用',
         loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
         refreshFailed: '模型列表刷新失败，当前显示上次加载的结果。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
         saveFailed: '未能保存此开关，请刷新后重试。', saving: '正在保存…',
         tab: 'Antigravity', pageTitle: 'Antigravity 设置',
-        imageTitle: '生成图片', imageTip: '在 Antigravity 对话中输入「生图：一只猫咪」。',
+        agentTipBefore: '在 DSH 对话中说「用 Antigravity 子代理把附件中的笔记总结成三条要点。」也可以让 DSH 调用 ', agentTipAfter: '。',
       },
     }
     const settingsStyles = `
@@ -102,7 +136,7 @@ window.__ModuleLoader__.load({
         font-size: 13px;
         line-height: 1.5;
       }
-      .agy-settings :is(h3, h4, p, ul, dl, dd) { margin: 0; }
+      .agy-settings :is(h3, h4, h5, p, ul, dl, dd) { margin: 0; }
       .agy-settings .agy-title { font-size: 20px; line-height: 1.35; font-weight: 650; }
       .agy-settings .agy-card {
         min-width: 0;
@@ -110,8 +144,8 @@ window.__ModuleLoader__.load({
         border-radius: 14px;
         background: var(--dsw-alias-bg-layer-1);
       }
-      .agy-settings .agy-account, .agy-settings .agy-model-header { padding: 13px 16px; }
-      .agy-settings .agy-account, .agy-settings .agy-login-form { display: grid; gap: 10px; }
+      .agy-settings .agy-account, .agy-settings .agy-model-header, .agy-settings .agy-quota { padding: 13px 16px; }
+      .agy-settings .agy-account, .agy-settings .agy-login-form, .agy-settings .agy-quota { display: grid; gap: 10px; }
       .agy-settings .agy-model-header { display: grid; gap: 5px; }
       .agy-settings .agy-item-heading { font-size: 15px; line-height: 1.4; font-weight: 600; }
       .agy-settings .agy-toolbar, .agy-settings .agy-actions {
@@ -182,8 +216,7 @@ window.__ModuleLoader__.load({
       .agy-settings .agy-models { padding: 0; list-style: none; }
       .agy-settings .agy-model-row {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 212px) 44px;
-        grid-template-areas: 'name limits switch';
+        grid-template-columns: minmax(0, 1fr) 44px;
         align-items: center;
         gap: 4px 14px;
         padding: 7px 16px;
@@ -193,25 +226,46 @@ window.__ModuleLoader__.load({
       @media (hover: hover) {
         .agy-settings .agy-model-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
       }
-      .agy-settings .agy-model-name { grid-area: name; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+      .agy-settings .agy-model-name { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
       .agy-settings .agy-model-id {
         display: block;
         color: var(--dsw-alias-label-secondary);
         font: 11px/1.45 ui-monospace, Consolas, monospace;
       }
-      .agy-settings .agy-model-limits {
-        grid-area: limits;
+      .agy-settings .agy-quota-groups { display: grid; gap: 8px; padding: 0; list-style: none; }
+      .agy-settings .agy-quota-group {
+        min-width: 0;
+        padding: 9px 12px;
+        border: 1px solid var(--dsw-alias-border-l2);
+        border-radius: 8px;
+        overflow-wrap: anywhere;
+      }
+      .agy-settings .agy-status-heading { font-size: 13px; font-weight: 600; }
+      .agy-settings .agy-status-details {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 4px 10px;
+        gap: 8px 16px;
+        padding-top: 6px;
         font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
       }
-      .agy-settings .agy-model-limits [data-metric='maxOutputTokens'] { grid-column: 2; }
-      .agy-settings .agy-model-limits dt { color: var(--dsw-alias-label-secondary); font-size: 11px; }
-      .agy-settings .agy-model-limits dd { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
-      .agy-settings .agy-unit { color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 400; }
+      .agy-settings .agy-status-details dt { font-weight: 500; }
+      .agy-settings .agy-quota-progress {
+        height: 4px;
+        margin: 4px 0;
+        overflow: hidden;
+        border-radius: 999px;
+        background: var(--dsw-alias-bg-overlay);
+      }
+      .agy-settings .agy-quota-progress > span {
+        display: block;
+        height: 100%;
+        background: var(--dsw-alias-state-business-primary);
+      }
+      .agy-settings .agy-diagnostics { border-top: 1px solid var(--dsw-alias-border-l2); padding-top: 9px; }
       .agy-settings .agy-switch {
-        grid-area: switch;
+        grid-column: 2;
+        grid-row: 1;
         justify-self: end;
         position: relative;
         display: grid;
@@ -269,16 +323,11 @@ window.__ModuleLoader__.load({
         border-radius: 10px;
         background: var(--dsw-alias-interactive-bg-hover);
       }
-      .agy-settings .agy-tip strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+      .agy-settings .agy-tip code { color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
       .agy-settings .agy-refresh-icon { font-size: 17px; line-height: 1; }
       @container agy-settings (max-width: 470px) {
-        .agy-settings .agy-model-row {
-          grid-template-columns: minmax(0, 1fr) 44px;
-          grid-template-areas: 'name switch';
-          column-gap: 8px;
-        }
-        .agy-settings .agy-model-row:has(.agy-model-limits) { grid-template-areas: 'name switch' 'limits limits'; }
-        .agy-settings .agy-model-limits { max-width: 212px; }
+        .agy-settings .agy-model-row { column-gap: 8px; }
+        .agy-settings .agy-status-details { grid-template-columns: minmax(0, 1fr); }
       }
       @media (forced-colors: active) {
         .agy-settings .agy-switch-input { opacity: 1; inset: auto; position: static; width: auto; height: auto; }
@@ -326,6 +375,7 @@ window.__ModuleLoader__.load({
       return {
         readSettings, disabledIds, setEnabled,
         models: async (refresh = false) => unwrap(await api.models(refresh)),
+        status: async (refresh = false) => unwrap(await api.status(refresh)),
         watchSettings: refresh => ctx.remote.$on('settings/document-updated', refresh),
         begin: async id => unwrap(await api.beginLogin(id)),
         submit: async (id, value) => unwrap(await api.submitLogin(id, value)),
@@ -334,7 +384,7 @@ window.__ModuleLoader__.load({
     }
 
     // The browser owns the attempt ID before either begin or cancel reaches the Host.
-    function Login({ ops, t, onSuccess }) {
+    function Login({ ops, t, onSuccess, authorized }) {
       const heading = useId()
       const section = useRef(null)
       const signIn = useRef(null)
@@ -476,6 +526,7 @@ window.__ModuleLoader__.load({
         if (active.current === attempt) { release(attempt); setPhase('idle') }
       }
       const idle = phase === 'idle' || phase === 'signedIn'
+      const signedIn = idle && (phase === 'signedIn' || authorized)
       const pending = ['starting', 'submitting', 'cancelling'].includes(phase)
       const errorId = `${heading}-error`
       return h('section', { className: 'agy-card agy-account', 'aria-labelledby': heading, ref: section },
@@ -483,8 +534,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'agy-account-copy' },
             h('h4', { className: 'agy-item-heading', id: heading }, t('account')),
             h('p', { className: 'agy-note', role: 'status' },
-              phase === 'signedIn' ? t('signedIn') : pending ? t(phase) : t('accountHelp'))),
-          idle ? button(t(phase === 'signedIn' ? 'signInAgain' : 'login'), { onClick: begin, ref: signIn, 'data-primary': phase === 'idle' ? '' : undefined }) : null,
+              signedIn ? t('signedIn') : pending ? t(phase) : t('accountHelp'))),
+          idle ? button(t(signedIn ? 'signInAgain' : 'login'), { onClick: begin, ref: signIn, 'data-primary': signedIn ? undefined : '' }) : null,
           phase === 'starting' || phase === 'submitting' ? button(t('cancel'), { onClick: cancel, ref: cancelAction }) : null),
         phase === 'paste' ? h('form', { onSubmit: submit, className: 'agy-login-form' },
           h('div', null, h('a', {
@@ -500,7 +551,100 @@ window.__ModuleLoader__.load({
         error ? h('p', { id: errorId, role: 'alert', className: 'agy-note agy-error' }, t(error)) : null)
     }
 
-    function Models({ ops, t, refreshKey }) {
+    const cliStatus = { ready: 'cliReady', missing: 'cliMissing', failed: 'cliFailed' }
+    const catalogStatus = { acp: 'catalogAcp', cli: 'catalogCli', auth: 'catalogAuth', unavailable: 'catalogUnavailable', unknown: 'statusUnknown' }
+    const quotaStatus = { auth: 'quotaAuth', unsupported: 'quotaUnsupported', unavailable: 'quotaUnavailable' }
+    const quotaWindow = { '5-hour': 'quotaFiveHour', weekly: 'quotaWeekly' }
+
+    function timeOf(timestamp, locale) {
+      const date = new Date(timestamp)
+      if (!Number.isFinite(date.getTime())) return null
+      return h('time', { dateTime: date.toISOString() }, date.toLocaleString(locale, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+      }))
+    }
+
+    function quotaGroups(groups, t) {
+      const locale = t('formatLocale')
+      const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 })
+      return h('ul', { className: 'agy-quota-groups', role: 'list' }, groups.map(({ name, windows }, index) =>
+        h('li', { key: index, className: 'agy-quota-group' },
+          h('h5', { className: 'agy-status-heading' }, name),
+          h('dl', { className: 'agy-status-details' }, windows.map(({ label, remainingPercent, resetAt }, windowIndex) => {
+            const known = remainingPercent !== undefined
+            const reset = timeOf(resetAt, locale)
+            return h('div', { key: windowIndex },
+              h('dt', null, Object.hasOwn(quotaWindow, label) ? t(quotaWindow[label]) : label),
+              h('dd', null,
+                h('span', null, known ? t('quotaRemaining').replace('{percent}', percent.format(remainingPercent / 100)) : t('quotaRemainingUnknown')),
+                known ? h('div', { className: 'agy-quota-progress', 'aria-hidden': true },
+                  h('span', { style: { width: `${remainingPercent}%` } })) : null,
+                h('p', { className: 'agy-note' }, reset ? t('quotaReset') : t('quotaResetUnknown'), reset ? ' ' : null, reset)))
+          })))))
+    }
+
+    function Quota({ ops, t, refreshKey, catalogRevision, setAuthorized }) {
+      const heading = useId()
+      const [refreshCount, setRefreshCount] = useState(0)
+      const [request, setRequest] = useState({ pending: true })
+      const [diagnostics, setDiagnostics] = useState(null)
+      const statusSequence = useRef(0)
+      function updateDiagnostics({ cli, version, catalog }, sequence) {
+        setDiagnostics(previous => !previous || sequence > previous.sequence ? { cli, version, catalog, sequence } : previous)
+      }
+      useEffect(() => {
+        let live = true
+        const sequence = ++statusSequence.current
+        setRequest(previous => ({ ...previous, pending: true, failed: false }))
+        ops.status(refreshKey > 0 || refreshCount > 0).then(data => {
+          if (!live) return
+          setRequest({ data })
+          updateDiagnostics(data, sequence)
+        }).catch(() => { if (live) setRequest({ failed: true }) })
+        return () => { live = false }
+      }, [ops, refreshCount, refreshKey])
+      useEffect(() => {
+        if (!catalogRevision) return
+        let live = true
+        const sequence = ++statusSequence.current
+        // Catalog completion updates diagnostics without interrupting a quota refresh.
+        ops.status(false).then(data => {
+          if (live) updateDiagnostics(data, sequence)
+        }).catch(() => {})
+        return () => { live = false }
+      }, [ops, catalogRevision])
+      const { data, failed, pending } = request
+      const quota = data?.quota
+      const authorized = quota?.state === 'available' || diagnostics?.catalog === 'acp'
+      useEffect(() => { setAuthorized(authorized) }, [authorized, setAuthorized])
+      const updated = timeOf(quota?.updatedAt, t('formatLocale'))
+      const groups = quota?.state === 'available' ? quota.groups.filter(group => group.windows.length > 0) : []
+      let feedback
+      if (pending) feedback = message(t('quotaLoading'))
+      else if (failed) feedback = message(t('statusFailed'), true)
+      else if (quota?.state !== 'available') feedback = message(t(quotaStatus[quota?.state] ?? 'quotaUnavailable'))
+      else if (groups.length === 0) feedback = message(t('quotaEmpty'))
+      return h('section', { className: 'agy-card agy-quota', 'aria-labelledby': heading },
+        h('header', { className: 'agy-toolbar' },
+          h('h4', { className: 'agy-item-heading', id: heading }, t('quota')),
+          button(t('quotaRefresh'), {
+            'aria-disabled': pending || undefined,
+            onClick: () => { if (!pending) setRefreshCount(count => count + 1) },
+          }, h('span', { className: 'agy-refresh-icon', 'aria-hidden': true }, '↻'))),
+        feedback,
+        groups.length > 0 ? quotaGroups(groups, t) : null,
+        updated ? h('p', { className: 'agy-note' }, t('quotaUpdated'), ' ', updated) : null,
+        h('div', { className: 'agy-diagnostics' },
+          h('h5', { className: 'agy-status-heading' }, t('diagnostics')),
+          h('dl', { className: 'agy-status-details' },
+            h('div', null, h('dt', null, t('diagnosticCli')),
+              h('dd', { className: 'agy-note' }, t(cliStatus[diagnostics?.cli] ?? 'statusUnknown'),
+                diagnostics?.version ? ` · ${diagnostics.version}` : null)),
+            h('div', null, h('dt', null, t('diagnosticCatalog')),
+              h('dd', { className: 'agy-note' }, t(catalogStatus[diagnostics?.catalog] ?? 'statusUnknown'))))))
+    }
+
+    function Models({ ops, t, refreshKey, setCatalogRevision }) {
       const heading = useId()
       const [catalog, setCatalog] = useState(null)
       const [snapshot, setSnapshot] = useState(null)
@@ -540,9 +684,13 @@ window.__ModuleLoader__.load({
         lastManualRefresh.current = refreshCount
         ops.models(force).then(models => { if (live) setCatalog(models) })
           .catch(() => { if (live) setCatalogError(true) })
-          .finally(() => { if (live) setLoading(false) })
+          .finally(() => {
+            if (!live) return
+            setLoading(false)
+            setCatalogRevision(revision => revision + 1)
+          })
         return () => { live = false }
-      }, [ops, refreshCount, refreshKey])
+      }, [ops, refreshCount, refreshKey, setCatalogRevision])
       async function persist(id, enabled) {
         if (saveLock.current || !snapshot?.writable || settingsError || settingsLoading) return
         saveLock.current = true
@@ -578,11 +726,6 @@ window.__ModuleLoader__.load({
         setSaveError(null)
         setRefreshCount(n => n + 1)
       }
-      function limit(key, tokens) {
-        if (tokens === undefined) return null
-        return h('div', { 'data-metric': key },
-          h('dt', null, t(key)), h('dd', null, tokens.toLocaleString(), ' ', h('span', { className: 'agy-unit' }, t('tokens'))))
-      }
       let summary
       if (saving) summary = t('saving')
       else if (showCount) {
@@ -599,12 +742,10 @@ window.__ModuleLoader__.load({
           catalog?.length > 0 && canToggle ? h('p', { className: 'agy-note' }, t('changes')) : null),
         modelStatus.length > 0 ? h('div', { className: 'agy-model-status' }, ...modelStatus) : null,
         rows.size > 0 ? h('ul', { className: 'agy-models', role: 'list' },
-          Array.from(rows.values(), ({ id, name, contextWindow, maxOutputTokens, unavailable }) => h('li', { key: id, className: 'agy-model-row' },
+          Array.from(rows.values(), ({ id, name, unavailable }) => h('li', { key: id, className: 'agy-model-row' },
             h('div', { className: 'agy-model-name' }, name,
               name !== id ? h('code', { className: 'agy-model-id' }, id) : null,
               unavailable && catalogLoaded ? h('p', { className: 'agy-note' }, t('unavailable')) : null),
-            contextWindow !== undefined || maxOutputTokens !== undefined ? h('dl', { className: 'agy-model-limits' },
-              limit('contextWindow', contextWindow), limit('maxOutputTokens', maxOutputTokens)) : null,
             snapshot ? h('div', { className: 'agy-switch' },
               h('input', {
                 type: 'checkbox', role: 'switch', className: 'agy-switch-input', 'aria-label': name,
@@ -617,12 +758,15 @@ window.__ModuleLoader__.load({
 
     function SettingsPage({ ops, t }) {
       const [refreshKey, setRefreshKey] = useState(0)
+      const [catalogRevision, setCatalogRevision] = useState(0)
+      const [authorized, setAuthorized] = useState(false)
       return h('section', { className: 'agy-settings' },
         h('style', null, settingsStyles),
         h('h3', { className: 'agy-title' }, t('pageTitle')),
-        h(Login, { ops, t, onSuccess: () => setRefreshKey(n => n + 1) }),
-        h(Models, { ops, t, refreshKey }),
-        h('p', { className: 'agy-tip agy-note' }, h('strong', null, t('imageTitle')), ' · ', t('imageTip')))
+        h('p', { className: 'agy-tip agy-note' }, t('agentTipBefore'), h('code', null, 'antigravity_agent'), t('agentTipAfter')),
+        h(Login, { ops, t, authorized, onSuccess: () => setRefreshKey(n => n + 1) }),
+        h(Quota, { ops, t, refreshKey, catalogRevision, setAuthorized }),
+        h(Models, { ops, t, refreshKey, setCatalogRevision }))
     }
     return {
       inject: ['slots', 'locale', 'remote', 'remote.settings'],

@@ -55,6 +55,9 @@ jobs:
       - name: Run tests
         run: pnpm test
 
+      - name: Verify the packaged plugin
+        run: pnpm exec node scripts/check-package.mjs
+
       - name: Verify release tag matches package version
         if: github.event_name == 'release'
         env:

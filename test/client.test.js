@@ -33,9 +33,10 @@ function one(tree, predicate) {
 const button = (tree, text) => one(tree, e => e.type === 'button' && e.children.includes(text))
 const hasText = (tree, text) => elements(tree, e => e.children.includes(text)).length > 0
 const switches = tree => elements(tree, e => e.props.role === 'switch' || e.props.type === 'checkbox')
-const metric = (tree, key) => one(tree, e => e.props['data-metric'] === key)
-const metricLabel = tree => one(tree, e => e.type === 'dt').children[0]
-const metricValue = tree => one(tree, e => e.type === 'dd').children[0]
+const timestamps = tree => elements(tree, e => e.type === 'time').map(e => e.props.dateTime)
+const accountStatus = (quota = { state: 'available', groups: [] }, diagnostics = {}) => ({
+  cli: 'ready', version: '1.5.23', catalog: 'acp', quota, ...diagnostics,
+})
 
 // Exercise the shipped callbacks and effects, not DOM layout. Each component
 // keeps its own hook slots; tests explicitly advance renders and async replies.
@@ -47,7 +48,8 @@ function hookFixture() {
     useRef: value => (frame.slots[frame.index++] ??= { current: value }),
     useState(value) {
       const cell = frame.slots[frame.index++] ??= { value: typeof value === 'function' ? value() : value }
-      return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next }]
+      cell.set ??= next => { cell.value = typeof next === 'function' ? next(cell.value) : next }
+      return [cell.value, cell.set]
     },
     useEffect(effect, deps) {
       const cell = frame.slots[frame.index++] ??= {}
@@ -59,10 +61,11 @@ function hookFixture() {
   function component(fn, props) {
     const state = { slots: [], effects: [], index: 0 }
     function render() {
+      const currentProps = typeof props === 'function' ? props() : props
       frame = state
       state.index = 0
       let tree
-      try { tree = fn(props) } finally { frame = undefined }
+      try { tree = fn(currentProps) } finally { frame = undefined }
       for (const effect of state.effects.splice(0)) effect()
       return tree
     }
@@ -87,7 +90,7 @@ async function loadPlugin(react) {
   })
 }
 
-async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
+async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en' } = {}) {
   const { react, component } = hookFixture()
   let entry, dictionary, dynamicInject
   const locales = new Map()
@@ -122,8 +125,8 @@ async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
       }
     },
     locale: {
-      register(ns, dict) { locales.set(ns, dict); dictionary = dict.en },
-      bind: ns => key => locales.get(ns).en[key],
+      register(ns, dict) { locales.set(ns, dict); dictionary = dict[language] },
+      bind: ns => key => locales.get(ns)[language][key],
     },
     slots: {
       inject: (_slot, register) => register(),
@@ -138,55 +141,41 @@ async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
   assert.equal(entry.options.id, 'antigravity')
   const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
-  return { events, inject: plugin.inject, dynamicInject, text: dictionary,
+  return { events, inject: plugin.inject, dynamicInject, text: dictionary, page: parent.render,
     sections: () => elements(parent.render(), e => typeof e.type === 'function').map(e => e.type.name),
     section(name) {
-      const el = one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
-      const child = component(el.type, el.props)
+      const entry = () => one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
+      const child = component(entry().type, () => entry().props)
       t.after(() => child.close())
       return child
     },
   }
 }
 
-test('shows only login, model switches, refresh, and read-only catalog limits in the Antigravity tab', async t => {
+test('shows login, quota and model switches without per-model capacity in the Antigravity tab', async t => {
   const legacy = {
     executable: 'legacy-agy', cwd: 'legacy-workspace', model: 'legacy-model', authMethod: 'legacy-auth',
     requestTimeoutMs: 123456, shutdownGraceMs: 1234, contextWindows: { a: 123, c: 456, 'legacy-override-only': 789 },
   }
-  const modelsWithLimits = [
-    { ...catalog[0], contextWindow: 262144, maxOutputTokens: 8192 },
-    { ...catalog[1], contextWindow: 1048576 },
-    { id: 'c', name: 'Model C', maxOutputTokens: 65536 },
-  ]
   const snapshot = view(1, ['retired'])
   Object.assign(snapshot.value, legacy)
   const { sections, section, text } = await mount(t, {
-    api: { models: async () => ok(modelsWithLimits) },
+    api: { models: async () => ok(catalog) },
     settings: {
       describe: async () => ok({ writable: true, namespaces: [snapshot] }),
       mutate: async () => assert.fail('rendering models should not write settings'),
     },
   })
-  assert.deepEqual(sections(), ['Login', 'Models'])
+  assert.deepEqual(sections(), ['Login', 'Quota', 'Models'])
   button(section('Login').render(), text.login)
   const tree = await section('Models').settle()
   const row = id => one(tree, e => e.type === 'li' && e.props.key === id)
-  const labels = id => elements(row(id), e => e.type === 'dt').map(e => e.children[0])
-  assert.deepEqual(labels('a'), [text.contextWindow, text.maxOutputTokens])
-  assert.deepEqual(labels('b'), [text.contextWindow])
-  assert.deepEqual(labels('c'), [text.maxOutputTokens])
-  assert.deepEqual(labels('retired'), [])
-  const contextLimit = metric(row('a'), 'contextWindow')
-  assert.equal(metricValue(contextLimit), (262144).toLocaleString())
-  assert.ok(hasText(contextLimit, text.tokens))
-  assert.equal(metricValue(metric(row('a'), 'maxOutputTokens')), (8192).toLocaleString())
-  assert.equal(metricValue(metric(row('b'), 'contextWindow')), (1048576).toLocaleString())
-  assert.equal(metricValue(metric(row('c'), 'maxOutputTokens')), (65536).toLocaleString())
+  assert.equal(elements(tree, e => e.type === 'dl').length, 0)
+  assert.ok(!Object.hasOwn(text, 'contextWindow') && !Object.hasOwn(text, 'maxOutputTokens'))
   assert.equal(switches(row('a'))[0].props['aria-label'], 'Model A')
   const header = one(tree, e => e.type === 'header')
   button(header, text.refresh)
-  assert.ok(hasText(header, '3 of 3 enabled'))
+  assert.ok(hasText(header, '2 of 2 enabled'))
   assert.ok(hasText(row('retired'), text.unavailable))
   assert.equal(elements(tree, e => e.props.key === 'legacy-override-only').length, 0)
   assert.ok(hasText(row('a'), 'Model A'))
@@ -194,6 +183,28 @@ test('shows only login, model switches, refresh, and read-only catalog limits in
   assert.deepEqual(elements(tree, e => e.type === 'input'), switches(tree))
   assert.deepEqual(elements(tree, e => e.type === 'button'), [button(tree, text.refresh)])
   assert.equal(elements(tree, e => e.type === 'form').length, 0)
+})
+
+test('explains the Antigravity subagent and its model switches in both settings languages', async t => {
+  for (const [language, example, heading] of [
+    ['en', 'Use the Antigravity subagent to summarize the attached notes in three bullets.', 'Subagent models'],
+    ['zh', '用 Antigravity 子代理把附件中的笔记总结成三条要点。', '子代理模型'],
+  ]) {
+    const { page, section, text } = await mount(t, {
+      language,
+      api: { models: async () => ok(catalog) },
+      settings: { describe: async () => settingsView(1, catalog.map(model => model.id)) },
+    })
+    const tip = one(page(), e => e.type === 'p' && e.props.className === 'agy-tip agy-note')
+    assert.ok(tip.children.some(child => typeof child === 'string' && child.includes(example)))
+    one(tip, e => e.type === 'code' && e.children.includes('antigravity_agent'))
+    const models = await section('Models').settle()
+    assert.ok(hasText(models, heading))
+    assert.ok(hasText(models, text.changes))
+    assert.match(text.changes, language === 'en' ? /current Antigravity model.*first enabled model/ : /当前模型.*第一个已启用的模型/)
+    assert.ok(hasText(models, text.allOff))
+    assert.doesNotMatch(Object.values(text).join(' '), /model picker|模型选择器|\/image|生图：/i)
+  }
 })
 
 test('writes only model switches in the Host-provided settings namespace', async t => {
@@ -260,6 +271,7 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
       ['settings.plugins.tab', 'antigravity'],
     ])
     assert.equal(typeof ctx.get('remote.antigravity').models, 'function')
+    assert.equal(typeof ctx.get('remote.antigravity').status, 'function')
     await fiber.dispose()
     assert.equal(ctx.get('remote.antigravity'), undefined)
   }
@@ -276,24 +288,35 @@ test('the browser mounts the same wire types and method signatures as the Host',
     result: codec(d.result),
   }))
   assert.deepEqual(describe(mounted.descriptors), describe(TYPERT.invocations))
-  const schema = mounted.descriptors.find(d => d.method === 'models').result.create()
-  for (const limits of [{}, { contextWindow: 1 }, { maxOutputTokens: 1 }, { contextWindow: 256, maxOutputTokens: 64 }]) {
-    assert.ok(schema.safeParse([{ ...catalog[0], ...limits }]).success)
-  }
+  const descriptor = method => mounted.descriptors.find(d => d.method === method)
+  const models = descriptor('models').result.create()
+  assert.ok(models.safeParse(catalog).success)
   for (const field of ['contextWindow', 'maxOutputTokens']) {
-    for (const invalid of [0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
-      assert.ok(!schema.safeParse([{ ...catalog[0], [field]: invalid }]).success)
-    }
+    assert.ok(!models.safeParse([{ ...catalog[0], [field]: 1 }]).success)
   }
-  assert.ok(!schema.safeParse([{ ...catalog[0], contextWindows: {} }]).success)
+  const status = descriptor('status')
+  const force = status.parameters[0].strictCodec.create()
+  assert.ok(force.safeParse(true).success)
+  assert.ok(!force.safeParse('true').success)
+  const reply = status.result.create()
+  const window = { label: '5-hour', remainingPercent: 0, resetAt: 1 }
+  const quota = { state: 'available', updatedAt: 1, groups: [{ name: 'Gemini', windows: [window] }] }
+  const withWindow = fields => accountStatus({ ...quota, groups: [{ name: 'Gemini', windows: [{ ...window, ...fields }] }] })
+  assert.ok(reply.safeParse(accountStatus(quota)).success)
+  assert.ok(reply.safeParse(withWindow({ remainingPercent: 100, resetAt: undefined })).success)
+  for (const fields of [{ remainingPercent: 101 }, { remainingPercent: -1 }, { resetAt: 0 }, { resetAt: 1.5 }, { unrecognized: true }]) {
+    assert.ok(!reply.safeParse(withWindow(fields)).success)
+  }
+  assert.ok(!reply.safeParse(accountStatus({ ...quota, extra: true })).success)
+  assert.ok(!reply.safeParse({ ...accountStatus(quota), extra: true }).success)
 })
 
-test('login and catalog limits work during a settings read failure; refresh restores switches', async t => {
+test('login and catalog work during a settings read failure; refresh restores switches', async t => {
   let reads = 0
   const forces = []
   const { section, text } = await mount(t, {
     api: {
-      models: async force => { forces.push(force); return ok([{ ...catalog[0], contextWindow: 256 }, catalog[1]]) },
+      models: async force => { forces.push(force); return ok(catalog) },
       beginLogin: async id => handle(id), cancelLogin: async () => ok(true),
     },
     settings: { describe: async () => ++reads === 1 ? fail('settings/unavailable') : settingsView(4, ['b']) },
@@ -301,8 +324,7 @@ test('login and catalog limits work during a settings read failure; refresh rest
   const models = section('Models')
   let tree = await models.settle()
   assert.ok(hasText(tree, text.settingsFailed))
-  assert.equal(metricLabel(metric(tree, 'contextWindow')), text.contextWindow)
-  assert.equal(metricValue(metric(tree, 'contextWindow')), '256')
+  assert.ok(hasText(tree, 'Model A'))
   assert.equal(switches(tree).length, 0, 'unknown settings do not imply enabled models')
   const login = section('Login')
   await button(login.render(), text.login).props.onClick()
@@ -317,17 +339,16 @@ test('login and catalog limits work during a settings read failure; refresh rest
   assert.deepEqual(switches(tree).map(e => e.props.checked), [true, false])
 })
 
-test('read-only profiles disable model switches and still show catalog limits', async t => {
+test('read-only profiles disable model switches and still show the catalog', async t => {
   const { section, text } = await mount(t, {
-    api: { models: async () => ok([{ ...catalog[0], maxOutputTokens: 8192 }]) },
+    api: { models: async () => ok(catalog.slice(0, 1)) },
     settings: { describe: async () => ok({ writable: false, namespaces: [view(2, [])] }) },
   })
   const tree = await section('Models').settle()
   assert.ok(one(tree, e => e.props.role === 'switch').props.disabled)
   assert.ok(hasText(tree, text.readOnly))
   assert.ok(!hasText(tree, text.changes))
-  assert.equal(metricLabel(metric(tree, 'maxOutputTokens')), text.maxOutputTokens)
-  assert.equal(metricValue(metric(tree, 'maxOutputTokens')), (8192).toLocaleString())
+  assert.ok(hasText(tree, 'Model A'))
 })
 
 test('a failed catalog refresh keeps the previous rows and offers a retry', async t => {
@@ -392,6 +413,147 @@ test('disabling the last model retries a revision conflict and keeps a switch fo
   assert.equal(modelA(tree).props.checked, true)
   assert.ok(!hasText(tree, text.allOff))
   assert.deepEqual(writes, [[1, ['b', 'a']], [2, ['b', 'concurrent', 'a']], [3, ['b', 'concurrent']]])
+})
+
+test('localizes shared quota windows and renders zero, missing values, resets and the last update', async t => {
+  const resetAt = Date.UTC(2030, 0, 2, 3, 4)
+  const updatedAt = Date.UTC(2030, 0, 1, 3, 4)
+  const { section, text } = await mount(t, { language: 'zh', api: {
+    status: async () => ok(accountStatus({ state: 'available', updatedAt, groups: [
+      { name: 'Gemini', windows: [{ label: '5-hour', remainingPercent: 0, resetAt }, { label: 'weekly' }] },
+      { name: 'Claude', windows: [{ label: 'Monthly', remainingPercent: 62.5 }] },
+    ] })),
+  } })
+  const tree = await section('Quota').settle()
+  for (const value of [text.quota, 'Gemini', 'Claude', '5 小时额度', '每周额度', 'Monthly', '剩余 0%', '剩余 62.5%',
+    text.quotaRemainingUnknown, text.quotaReset, text.quotaResetUnknown, text.quotaUpdated,
+    text.diagnostics, text.cliReady, ' · 1.5.23', text.catalogAcp]) {
+    assert.ok(hasText(tree, value), `missing ${value}`)
+  }
+  assert.deepEqual(timestamps(tree), [resetAt, updatedAt].map(value => new Date(value).toISOString()))
+})
+
+test('refreshes quota independently of the catalog and model switches, exposing status errors and retries', async t => {
+  const quotaRequests = [], modelRequests = [], writes = []
+  const responses = [
+    fail('antigravity/status-failed'),
+    ok(accountStatus({ state: 'unavailable', updatedAt: 1, groups: [] }, { cli: 'missing', version: undefined, catalog: 'unknown' })),
+    ok(accountStatus({ state: 'unsupported', groups: [] }, { cli: 'failed', version: undefined, catalog: 'unavailable' })),
+    ok(accountStatus({ state: 'available', groups: [] }, { catalog: 'cli' })),
+  ]
+  let snapshot = view(1, [])
+  const { section, text } = await mount(t, { api: {
+    async status(force) {
+      quotaRequests.push(force)
+      return force ? responses.shift() : ok(accountStatus({ state: 'auth', groups: [] }, { catalog: 'auth' }))
+    },
+    async models(force) { modelRequests.push(force); return ok(catalog) },
+  }, settings: {
+    describe: async () => ok({ writable: true, namespaces: [snapshot] }),
+    async mutate(_namespace, [operation], revision) {
+      writes.push(Array.from(operation.value))
+      return ok(snapshot = view(revision + 1, Array.from(operation.value)))
+    },
+  } })
+  const quota = section('Quota')
+  const models = section('Models')
+  const login = section('Login')
+  await models.settle()
+  let tree = await quota.settle()
+  assert.ok(hasText(tree, text.quotaAuth) && hasText(tree, text.catalogAuth))
+  const refresh = async () => {
+    button(tree, text.quotaRefresh).props.onClick()
+    tree = await quota.settle()
+  }
+  await refresh()
+  assert.equal(one(tree, e => e.props.role === 'alert').children[0], text.statusFailed)
+  assert.ok(!hasText(tree, text.quotaAuth))
+  button(login.render(), text.login)
+  switches(models.render())[0].props.onChange({ target: { checked: false } })
+  assert.equal(switches(await models.settle())[0].props.checked, false)
+  assert.deepEqual(writes, [['a']])
+  await refresh()
+  assert.ok(hasText(tree, text.quotaUnavailable) && hasText(tree, text.cliMissing) && hasText(tree, text.statusUnknown))
+  assert.ok(hasText(tree, text.quotaUpdated))
+  await refresh()
+  assert.ok(hasText(tree, text.quotaUnsupported) && hasText(tree, text.cliFailed) && hasText(tree, text.catalogUnavailable))
+  await refresh()
+  assert.ok(hasText(tree, text.quotaEmpty) && hasText(tree, text.catalogCli))
+  assert.deepEqual(quotaRequests, [false, false, true, true, true, true])
+  assert.deepEqual(modelRequests, [false])
+  button(models.render(), text.refresh).props.onClick()
+  await models.settle()
+  assert.deepEqual(modelRequests, [false, true])
+  await quota.settle()
+  assert.deepEqual(quotaRequests, [false, false, true, true, true, true, false])
+})
+
+test('catalog settlement updates diagnostics and either ACP or quota evidence marks the account authorized', async t => {
+  const requests = []
+  let catalogState = 'unknown'
+  const { section, text } = await mount(t, { api: {
+    async models(force) {
+      catalogState = force ? 'unavailable' : 'acp'
+      return force ? fail('antigravity/catalog-unavailable') : ok(catalog)
+    },
+    async status(force) {
+      requests.push(force)
+      const windows = [{ label: 'weekly', remainingPercent: 40 }]
+      const quota = force ? { state: 'available', groups: [{ name: 'Gemini', windows }] }
+        : { state: 'unsupported', groups: [] }
+      return ok(accountStatus(quota, { catalog: catalogState }))
+    },
+  }, settings: { describe: async () => settingsView(1, []) } })
+  const quota = section('Quota')
+  const models = section('Models')
+  const login = section('Login')
+  assert.ok(hasText(await quota.settle(), text.statusUnknown))
+  button(login.render(), text.login)
+
+  await models.settle()
+  let tree = await quota.settle()
+  assert.ok(hasText(tree, text.catalogAcp) && hasText(tree, text.quotaUnsupported))
+  assert.ok(hasText(login.render(), text.signedIn))
+  button(login.render(), text.signInAgain)
+
+  button(tree, text.quotaRefresh).props.onClick()
+  assert.ok(hasText(await quota.settle(), '40% remaining'))
+  button(models.render(), text.refresh).props.onClick()
+  assert.ok(hasText(await models.settle(), text.refreshFailed))
+  tree = await quota.settle()
+  assert.ok(hasText(tree, text.catalogUnavailable) && hasText(tree, '40% remaining'))
+  assert.ok(hasText(login.render(), text.signedIn))
+  button(login.render(), text.signInAgain)
+  assert.deepEqual(requests, [false, false, true, false])
+})
+
+test('successful login refreshes quota and ignores the status reply from before sign-in', async t => {
+  const waiting = Promise.withResolvers()
+  const requests = []
+  const { section, text } = await mount(t, { api: {
+    async status(force) {
+      requests.push(force)
+      return force ? ok(accountStatus({ state: 'available', groups: [{ name: 'Gemini', windows: [{ label: 'weekly', remainingPercent: 25 }] }] })) : waiting.promise
+    },
+    beginLogin: async id => handle(id), submitLogin: async () => ok(true), cancelLogin: async () => ok(true),
+  } })
+  const quota = section('Quota')
+  const login = section('Login')
+  let tree = await quota.settle()
+  assert.ok(hasText(tree, text.quotaLoading))
+  assert.equal(button(tree, text.quotaRefresh).props['aria-disabled'], true)
+  button(tree, text.quotaRefresh).props.onClick()
+  await button(login.render(), text.login).props.onClick()
+  const form = await login.settle()
+  one(form, e => e.type === 'input').props.ref.current = { value: 'synthetic-code' }
+  await one(form, e => e.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.ok(hasText(await login.settle(), text.signedIn))
+  tree = await quota.settle()
+  assert.deepEqual(requests, [false, true])
+  assert.ok(hasText(tree, '25% remaining'))
+  waiting.resolve(ok(accountStatus({ state: 'auth', groups: [] }, { catalog: 'auth' })))
+  tree = await quota.settle()
+  assert.ok(hasText(tree, '25% remaining') && !hasText(tree, text.quotaAuth))
 })
 
 test('closing before begin settles immediately cancels the client-generated attempt id', async t => {

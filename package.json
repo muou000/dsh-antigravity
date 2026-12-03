@@ -1,7 +1,7 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "1.2.6",
-  "description": "Antigravity ACP model provider for DeepSeek Harness",
+  "version": "2.0.0",
+  "description": "Google Antigravity ACP subagent for DeepSeek Harness",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -13,12 +13,12 @@
   },
   "files": [
     "index.js",
+    "antigravity-agent.js",
+    "acp-client.js",
     "image-output.js",
     "image-request.js",
-    "usage.js",
-    "acp-reuse.js",
+    "agy-status.js",
     "native-images.js",
-    "tool-bridge.js",
     "model-catalog.js",
     "auth.js",
     "client.js",

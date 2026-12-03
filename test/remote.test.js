@@ -58,6 +58,8 @@ test('Gateway enforces the declared wire types and refuses peer identity in argu
   const f = await fixture(t, {})
   const id = randomUUID()
   errorCode(await f.call('models', { refresh: 'yes' }), 'gateway/input-invalid')
+  errorCode(await f.call('status', { refresh: 'yes' }), 'gateway/input-invalid')
+  errorCode(await f.call('status', { refresh: true }, peer('guest', 'guest')), 'antigravity/forbidden')
   errorCode(await f.call('beginLogin', {}), 'gateway/arguments-invalid')
   errorCode(await f.call('beginLogin', { id: 'not-a-uuid' }), 'gateway/input-invalid')
   errorCode(await f.call('submitLogin', { id, value: 'x'.repeat(16385) }), 'gateway/input-invalid')
