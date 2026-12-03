@@ -11,10 +11,10 @@ import * as zod from 'zod'
 import { TYPERT } from '../remote.js'
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-const provider = { provider: 'antigravity', settingsNs: 'custom-antigravity-entry', settingsPath: [] }
+const settingsNs = 'custom-antigravity-entry'
 const ok = value => ({ ok: true, value })
 const fail = code => ({ ok: false, error: { code } })
-const view = (revision, disabledModels) => ({ ns: provider.settingsNs, revision, value: { disabledModels } })
+const view = (revision, disabledModels) => ({ ns: settingsNs, revision, value: { disabledModels } })
 const settingsView = (revision, disabled) => ok({ writable: true, namespaces: [view(revision, disabled)] })
 const catalog = [{ id: 'a', name: 'Model A' }, { id: 'b', name: 'Model B' }]
 const authUrl = 'https://accounts.google.com/o/oauth2/auth?state=test'
@@ -33,13 +33,17 @@ function one(tree, predicate) {
 const button = (tree, text) => one(tree, e => e.type === 'button' && e.children.includes(text))
 const hasText = (tree, text) => elements(tree, e => e.children.includes(text)).length > 0
 const switches = tree => elements(tree, e => e.props.role === 'switch' || e.props.type === 'checkbox')
+const metric = (tree, key) => one(tree, e => e.props['data-metric'] === key)
+const metricLabel = tree => one(tree, e => e.type === 'dt').children[0]
+const metricValue = tree => one(tree, e => e.type === 'dd').children[0]
 
 // Exercise the shipped callbacks and effects, not DOM layout. Each component
 // keeps its own hook slots; tests explicitly advance renders and async replies.
 function hookFixture() {
-  let frame
+  let frame, nextId = 0
   const react = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
+    useId() { return (frame.slots[frame.index++] ??= { id: `fixture-${++nextId}` }).id },
     useRef: value => (frame.slots[frame.index++] ??= { current: value }),
     useState(value) {
       const cell = frame.slots[frame.index++] ??= { value: typeof value === 'function' ? value() : value }
@@ -83,7 +87,7 @@ async function loadPlugin(react) {
   })
 }
 
-async function mount(t, { api = {}, settings = {}, providers = [provider], inspectMount } = {}) {
+async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
   const { react, component } = hookFixture()
   let entry, telemetryEntry, dictionary, dynamicInject
   const locales = new Map()
@@ -91,7 +95,6 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
   const events = []
   const context = {
     remote: {
-      llm: { listConfigurableProviders: async () => ok([{ provider: 'unrelated' }, ...providers]) },
       settings,
       async $mount(contribution) {
         assert.ok(contribution.descriptors.length > 0, 'mount a nonempty remote contribution')
@@ -102,7 +105,7 @@ async function mount(t, { api = {}, settings = {}, providers = [provider], inspe
       },
       get antigravity() {
         events.push('bind')
-        return api
+        return { settingsNamespace: async () => ok(settingsNs), ...api }
       },
       $on(event) { assert.equal(event, 'settings/document-updated'); return () => {} },
     },
@@ -171,15 +174,22 @@ test('shows only login, model switches, refresh, and read-only catalog limits in
   assert.deepEqual(sections(), ['Login', 'Models'])
   button(section('Login').render(), text.login)
   const tree = await section('Models').settle()
-  const row = id => one(tree, e => e.type === 'div' && e.props.key === id)
-  const labels = id => elements(row(id), e => e.type === 'span').map(e => e.children[0])
-  assert.deepEqual(labels('a'), [
-    `${text.contextWindow}: ${(262144).toLocaleString()}`,
-    `${text.maxOutputTokens}: ${(8192).toLocaleString()}`,
-  ])
-  assert.deepEqual(labels('b'), [`${text.contextWindow}: ${(1048576).toLocaleString()}`])
-  assert.deepEqual(labels('c'), [`${text.maxOutputTokens}: ${(65536).toLocaleString()}`])
+  const row = id => one(tree, e => e.type === 'li' && e.props.key === id)
+  const labels = id => elements(row(id), e => e.type === 'dt').map(e => e.children[0])
+  assert.deepEqual(labels('a'), [text.contextWindow, text.maxOutputTokens])
+  assert.deepEqual(labels('b'), [text.contextWindow])
+  assert.deepEqual(labels('c'), [text.maxOutputTokens])
   assert.deepEqual(labels('retired'), [])
+  const contextLimit = metric(row('a'), 'contextWindow')
+  assert.equal(metricValue(contextLimit), (262144).toLocaleString())
+  assert.ok(hasText(contextLimit, text.tokens))
+  assert.equal(metricValue(metric(row('a'), 'maxOutputTokens')), (8192).toLocaleString())
+  assert.equal(metricValue(metric(row('b'), 'contextWindow')), (1048576).toLocaleString())
+  assert.equal(metricValue(metric(row('c'), 'maxOutputTokens')), (65536).toLocaleString())
+  assert.equal(switches(row('a'))[0].props['aria-label'], 'Model A')
+  const header = one(tree, e => e.type === 'header')
+  button(header, text.refresh)
+  assert.ok(hasText(header, '3 of 3 enabled'))
   assert.ok(hasText(row('retired'), text.unavailable))
   assert.equal(elements(tree, e => e.props.key === 'legacy-override-only').length, 0)
   assert.ok(hasText(row('a'), 'Model A'))
@@ -189,15 +199,15 @@ test('shows only login, model switches, refresh, and read-only catalog limits in
   assert.equal(elements(tree, e => e.type === 'form').length, 0)
 })
 
-test('writes only model switches at the Host settings path', async t => {
-  const address = { ...provider, settingsPath: ['profiles', 'work'] }
+test('writes only model switches in the Host-provided settings namespace', async t => {
   const profile = { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: ['b'] }
-  const saved = { ns: address.settingsNs, revision: 7, value: { profiles: { work: profile } } }
+  const saved = { ns: settingsNs, revision: 7, value: profile }
+  const other = { ns: 'llm-antigravity', revision: 100, value: { disabledModels: ['a'] } }
   const writes = []
   const { section } = await mount(t, {
-    providers: [address], api: { models: async () => ok(catalog) },
+    api: { models: async () => ok(catalog) },
     settings: {
-      describe: async () => ok({ writable: true, namespaces: [saved] }),
+      describe: async () => ok({ writable: true, namespaces: [other, saved] }),
       async mutate(ns, operations, revision) {
         writes.push({ ns, operations: JSON.parse(JSON.stringify(operations)), revision })
         for (const op of operations) profile[op.path.at(-1)] = Array.from(op.value)
@@ -210,8 +220,8 @@ test('writes only model switches at the Host settings path', async t => {
   assert.deepEqual(rows.map(e => e.props.checked), [true, false])
   rows[1].props.onChange({ target: { checked: true } })
   assert.deepEqual(switches(await models.settle()).map(e => e.props.checked), [true, true])
-  assert.deepEqual(writes, [{ ns: address.settingsNs, revision: 7, operations: [
-    { op: 'set', path: ['profiles', 'work', 'disabledModels'], value: [] },
+  assert.deepEqual(writes, [{ ns: settingsNs, revision: 7, operations: [
+    { op: 'set', path: ['disabledModels'], value: [] },
   ] }])
   assert.deepEqual(profile, { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: [] })
 })
@@ -283,7 +293,6 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
   })
   ctx.provide('locale', { register() {}, bind: () => key => key })
   ctx.provide('remote.settings', {})
-  ctx.provide('remote.llm', {})
   ctx.provide('connection', { interactions: 'none', rpc: { open() {} } })
   await ctx.plugin(TypertRegistry)
   await ctx.plugin(gateway)
@@ -336,7 +345,8 @@ test('login and catalog limits work during a settings read failure; refresh rest
   const models = section('Models')
   let tree = await models.settle()
   assert.ok(hasText(tree, text.settingsFailed))
-  assert.ok(hasText(tree, `${text.contextWindow}: 256`))
+  assert.equal(metricLabel(metric(tree, 'contextWindow')), text.contextWindow)
+  assert.equal(metricValue(metric(tree, 'contextWindow')), '256')
   assert.equal(switches(tree).length, 0, 'unknown settings do not imply enabled models')
   const login = section('Login')
   await button(login.render(), text.login).props.onClick()
@@ -360,7 +370,30 @@ test('read-only profiles disable model switches and still show catalog limits', 
   assert.ok(one(tree, e => e.props.role === 'switch').props.disabled)
   assert.ok(hasText(tree, text.readOnly))
   assert.ok(!hasText(tree, text.changes))
-  assert.ok(hasText(tree, `${text.maxOutputTokens}: ${(8192).toLocaleString()}`))
+  assert.equal(metricLabel(metric(tree, 'maxOutputTokens')), text.maxOutputTokens)
+  assert.equal(metricValue(metric(tree, 'maxOutputTokens')), (8192).toLocaleString())
+})
+
+test('a failed catalog refresh keeps the previous rows and offers a retry', async t => {
+  const requests = []
+  const { section, text } = await mount(t, {
+    api: { async models(force) {
+      requests.push(force)
+      return requests.length === 2 ? fail('antigravity/catalog-unavailable') : ok(catalog)
+    } },
+    settings: { describe: async () => settingsView(4, ['b']) },
+  })
+  const models = section('Models')
+  button(await models.settle(), text.refresh).props.onClick()
+  const failed = await models.settle()
+  assert.ok(hasText(failed, text.refreshFailed))
+  assert.deepEqual(switches(failed).map(e => e.props.checked), [true, false])
+  assert.ok(!button(failed, text.refresh).props['aria-disabled'])
+  button(failed, text.refresh).props.onClick()
+  const recovered = await models.settle()
+  assert.deepEqual(requests, [false, true, true])
+  assert.ok(!hasText(recovered, text.refreshFailed))
+  assert.ok(hasText(recovered, '1 of 2 enabled'))
 })
 
 test('an empty catalog stays empty even with a saved model switch', async t => {
@@ -380,7 +413,7 @@ test('disabling the last model retries a revision conflict and keeps a switch fo
   const { section, text } = await mount(t, { api: { models: async () => ok(catalog) }, settings: {
     describe: async () => ok({ writable: true, namespaces: [saved] }),
     async mutate(ns, [op], revision) {
-      assert.equal(ns, provider.settingsNs)
+      assert.equal(ns, settingsNs)
       assert.deepEqual(Array.from(op.path), ['disabledModels'])
       assert.equal(op.op, 'set')
       writes.push([revision, Array.from(op.value)])
@@ -392,7 +425,7 @@ test('disabling the last model retries a revision conflict and keeps a switch fo
   } })
   const models = section('Models')
   let tree = await models.settle()
-  const modelA = tree => switches(one(tree, e => e.type === 'label' && e.children.includes('Model A')))[0]
+  const modelA = tree => one(tree, e => e.props.role === 'switch' && e.props['aria-label'] === 'Model A')
   assert.equal(modelA(tree).props.checked, true)
   modelA(tree).props.onChange({ target: { checked: false } })
   tree = await models.settle()

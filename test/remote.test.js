@@ -39,7 +39,9 @@ function errorCode(result, expected) {
 
 test('package descriptors load and dispatch through the Gateway, then unload independently of the service', async t => {
   const args = []
-  const f = await fixture(t, { models(refresh) { args.push(refresh); return catalog } })
+  const f = await fixture(t, { settingsNamespace: 'custom-antigravity-entry', models(refresh) { args.push(refresh); return catalog } })
+  assert.deepEqual(await f.call('settingsNamespace', {}), { ok: true, value: 'custom-antigravity-entry' })
+  errorCode(await f.call('settingsNamespace', {}, peer('guest', 'guest')), 'antigravity/forbidden')
   assert.deepEqual(await f.call('models', { refresh: false }), { ok: true, value: catalog })
   assert.deepEqual(args, [false])
   errorCode(await f.call('models', { refresh: true }, peer('guest', 'guest')), 'antigravity/forbidden')

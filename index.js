@@ -1043,17 +1043,14 @@ export function apply(ctx, config) {
   }
   const logins = createLoginManager(ctx.subprocess, () => ({}), refresh)
   const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
-  let disposeProviders
   try {
-    disposeProviders = ctx.llm.registerConfigurableProviders([{
-      provider: PROVIDER,
-      displayName: 'Antigravity',
-      settingsNs: ctx.fiber.entry?.options.id ?? name,
-      settingsPath: [],
-    }])
+    // The dedicated tab edits the plugin's own settings. Registering a
+    // configurable provider would also create a generic Models editor.
+    const settingsNamespace = ctx.fiber.entry?.options.id
     registerTelemetry(ctx)
     registerAntigravityRemote(ctx, {
       ...logins,
+      settingsNamespace,
       models(forceRefresh) {
         if (forceRefresh) refresh()
         return adapter.settingsModels()
@@ -1061,12 +1058,10 @@ export function apply(ctx, config) {
     })
     return () => {
       logins.dispose()
-      disposeProviders()
       disposeAdapter()
     }
   } catch (error) {
     logins.dispose()
-    disposeProviders?.()
     disposeAdapter()
     throw error
   }

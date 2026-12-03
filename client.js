@@ -2,7 +2,7 @@
 window.__ModuleLoader__.load({
   id: '@muou000/dsh-antigravity',
   factory(require) {
-    const { createElement: h, useEffect, useRef, useState } = require('react')
+    const { createElement: h, useEffect, useId, useRef, useState } = require('react')
     const { z } = require('zod')
     const packageName = '@muou000/dsh-antigravity'
     const slot = 'settings.plugins.tab'
@@ -22,6 +22,7 @@ window.__ModuleLoader__.load({
     const contribution = {
       package: packageName,
       descriptors: [
+        method('settingsNamespace', [], codec('settingsNamespace', z.string().min(1))),
         method('models', [parameter('refresh', codec('refresh', z.boolean()))], codec('models', z.array(z.strictObject({
           id: z.string(), name: z.string(),
           contextWindow: z.int().positive().optional(), maxOutputTokens: z.int().positive().optional(),
@@ -76,9 +77,10 @@ window.__ModuleLoader__.load({
     }
     const dictionaries = {
       en: {
+        account: 'Google account', accountHelp: 'Sign in to authorize Antigravity on this host.',
         login: 'Sign in with Google', starting: 'Opening Google sign-in…',
-        paste: 'Paste the authorization code or callback URL from Google.', open: 'If the browser did not open, open Google sign-in',
-        submit: 'Finish sign-in', submitting: 'Finishing sign-in…', cancel: 'Cancel', signedIn: 'Signed in to Antigravity.',
+        paste: 'Authorization code or full callback URL', open: 'Browser didn’t open? Open Google sign-in',
+        submit: 'Finish sign-in', submitting: 'Finishing sign-in…', cancel: 'Cancel', signedIn: 'Signed in to Antigravity.', signInAgain: 'Sign in again',
         beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check that agy is on the DSH Host PATH.',
         agyFailed: 'The agy sign-in process stopped. Check agy on the Host, then start a new sign-in.',
         timedOut: 'agy did not return a sign-in link in time. Check agy on the Host and try again.',
@@ -89,20 +91,24 @@ window.__ModuleLoader__.load({
         invalidCode: 'Paste the code or the full callback URL from this sign-in, then try again.',
         busy: 'A Google sign-in is already in progress. Finish or cancel it before starting another.',
         expired: 'This sign-in has expired. Start again to get a new authorization link.',
-        models: 'Available models', loading: 'Loading models…', refresh: 'Refresh models',
-        changes: 'Model switches save automatically. If you turn off your current model, choose another in the model picker. To create an image, try “Generate an image of a cat” or “/image a cat”.',
-        contextWindow: 'Context window (tokens)', maxOutputTokens: 'Reference max output (tokens)',
+        models: 'Available models', loading: 'Loading models…', settingsLoading: 'Reading model settings…', refresh: 'Refresh models',
+        changes: 'Switches save automatically. If you disable your current model, choose another in the model picker.',
+        contextWindow: 'Context window', maxOutputTokens: 'Max output (ref.)', tokens: 'tokens',
+        enabledCount: '{enabled} of {total} enabled',
         allOff: 'All Antigravity models are off. Turn one on to use it in the model picker.',
         empty: 'Antigravity did not return any models.', unavailable: 'Not in the current catalog',
         loadFailed: 'Could not load the model list. Check your sign-in and refresh.',
+        refreshFailed: 'Could not refresh the model list. Showing the last loaded list.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
-        saveFailed: 'Could not save the change. Refresh and try again.', saving: 'Saving…',
+        saveFailed: 'Could not save this switch. Refresh and try again.', saving: 'Saving…',
         tab: 'Antigravity', pageTitle: 'Antigravity settings',
+        imageTitle: 'Image generation', imageTip: 'Type “/image a cat” in an Antigravity chat.',
       },
       zh: {
+        account: 'Google 账号', accountHelp: '通过 Google 为此主机上的 Antigravity 授权。',
         login: '使用 Google 登录', starting: '正在打开 Google 登录页面…',
-        paste: '粘贴 Google 返回的授权码或完整回调地址。', open: '浏览器未自动打开？打开 Google 登录页面',
-        submit: '完成登录', submitting: '正在完成登录…', cancel: '取消', signedIn: '已登录 Antigravity。',
+        paste: '授权码或完整回调地址', open: '浏览器未自动打开？打开 Google 登录页面',
+        submit: '完成登录', submitting: '正在完成登录…', cancel: '取消', signedIn: '已登录 Antigravity。', signInAgain: '重新登录',
         beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请确认 DSH Host 能通过 PATH 找到 agy。',
         agyFailed: 'agy 登录进程已停止。请检查 Host 上的 agy，然后重新登录。',
         timedOut: '等待 agy 返回登录链接超时。请检查 Host 上的 agy，然后重试。',
@@ -113,24 +119,217 @@ window.__ModuleLoader__.load({
         invalidCode: '请粘贴本次登录返回的授权码或完整回调地址，然后重试。',
         busy: '已有 Google 登录正在进行。请先完成或取消该登录，再重新开始。',
         expired: '本次登录已过期。请重新登录，获取新的授权链接。',
-        models: '可用模型', loading: '正在加载模型…', refresh: '刷新模型',
-        changes: '模型开关会自动保存。关闭当前模型后，请在模型选择器中改选其他模型。要生成图片，可以说「帮我生成一张猫咪图片」或输入「生图：一只猫咪」。',
-        contextWindow: '上下文窗口（token）', maxOutputTokens: '参考最大输出（token）',
+        models: '可用模型', loading: '正在加载模型…', settingsLoading: '正在读取模型设置…', refresh: '刷新模型',
+        changes: '开关自动保存。关闭当前模型后，请在模型选择器中改选其他模型。',
+        contextWindow: '上下文窗口', maxOutputTokens: '参考最大输出', tokens: 'token',
+        enabledCount: '已启用 {enabled} / {total}',
         allOff: '所有 Antigravity 模型均已关闭。开启一个模型后，即可在模型选择器中使用。',
         empty: 'Antigravity 未返回任何模型。', unavailable: '当前目录不可用',
         loadFailed: '无法获取模型列表。请确认登录状态后刷新。',
+        refreshFailed: '模型列表刷新失败，当前显示上次加载的结果。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
-        saveFailed: '未能保存更改，请刷新后重试。', saving: '正在保存…',
+        saveFailed: '未能保存此开关，请刷新后重试。', saving: '正在保存…',
         tab: 'Antigravity', pageTitle: 'Antigravity 设置',
+        imageTitle: '生成图片', imageTip: '在 Antigravity 对话中输入「生图：一只猫咪」。',
       },
     }
-    const stack = { display: 'grid', gap: 8, minWidth: 0 }
-    const actions = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }
-    const control = { font: 'inherit', color: 'inherit', background: 'var(--dsw-alias-settings-card-fill)', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6, padding: '4px 10px' }
-    const note = { margin: 0, color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }
-    const alert = { ...note, color: 'var(--dsw-alias-state-error-primary)' }
-    const button = (label, props) => h('button', { type: 'button', style: control, ...props }, label)
-    const message = (text, error = false) => h('p', { role: error ? 'alert' : 'status', style: error ? alert : note }, text)
+    const settingsStyles = `
+      .agy-settings {
+        display: grid;
+        gap: 14px;
+        min-width: 0;
+        container: agy-settings / inline-size;
+        color: var(--dsw-alias-label-primary);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .agy-settings :is(h3, h4, p, ul, dl, dd) { margin: 0; }
+      .agy-settings .agy-title { font-size: 20px; line-height: 1.35; font-weight: 650; }
+      .agy-settings .agy-card {
+        min-width: 0;
+        border: 1px solid var(--dsw-alias-border-l3);
+        border-radius: 14px;
+        background: var(--dsw-alias-bg-layer-1);
+      }
+      .agy-settings .agy-account, .agy-settings .agy-model-header { padding: 13px 16px; }
+      .agy-settings .agy-account, .agy-settings .agy-login-form { display: grid; gap: 10px; }
+      .agy-settings .agy-model-header { display: grid; gap: 5px; }
+      .agy-settings .agy-item-heading { font-size: 15px; line-height: 1.4; font-weight: 600; }
+      .agy-settings .agy-toolbar, .agy-settings .agy-actions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px 12px;
+      }
+      .agy-settings .agy-toolbar { justify-content: space-between; }
+      .agy-settings .agy-account-copy { flex: 1 1 175px; }
+      .agy-settings .agy-note { color: var(--dsw-alias-label-secondary); font-size: 12px; }
+      .agy-settings .agy-button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 34px;
+        padding: 5px 11px;
+        border: 1px solid var(--dsw-alias-border-l3);
+        border-radius: 8px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .agy-settings .agy-button[data-primary] {
+        border-color: transparent;
+        background: var(--dsw-alias-button-primary-fill);
+        color: var(--dsw-alias-label-primary-foreground);
+      }
+      .agy-settings .agy-button:enabled:not([aria-disabled='true']):hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .agy-settings .agy-button[data-primary]:enabled:hover { background: var(--dsw-alias-button-primary-hover); }
+      .agy-settings .agy-button:is(:disabled, [aria-disabled='true']) { opacity: .63; cursor: default; }
+      .agy-settings :is(.agy-button, .agy-input, .agy-link):focus-visible,
+      .agy-settings .agy-switch-input:focus-visible + .agy-switch-track {
+        outline: 2px solid var(--dsw-alias-state-business-primary);
+        outline-offset: 2px;
+      }
+      .agy-settings .agy-link { color: var(--dsw-alias-link); text-decoration: underline; text-underline-offset: 3px; }
+      .agy-settings .agy-login-form {
+        padding: 12px;
+        border-radius: 10px;
+        background: var(--dsw-alias-interactive-bg-hover);
+      }
+      .agy-settings .agy-login-label { display: grid; gap: 5px; font-weight: 500; }
+      .agy-settings .agy-input {
+        box-sizing: border-box;
+        width: 100%;
+        min-width: 0;
+        min-height: 36px;
+        padding: 6px 9px;
+        border: 1px solid var(--dsw-alias-border-l4);
+        border-radius: 8px;
+        background: var(--dsw-alias-bg-layer-1);
+        color: inherit;
+        font: inherit;
+      }
+      .agy-settings .agy-count {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--dsw-alias-interactive-bg-hover);
+        color: var(--dsw-alias-label-secondary);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .agy-settings .agy-models { padding: 0; list-style: none; }
+      .agy-settings .agy-model-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 212px) 44px;
+        grid-template-areas: 'name limits switch';
+        align-items: center;
+        gap: 4px 14px;
+        padding: 7px 16px;
+        border-top: 1px solid var(--dsw-alias-border-l2);
+      }
+      .agy-settings .agy-model-row:last-child { border-radius: 0 0 13px 13px; }
+      @media (hover: hover) {
+        .agy-settings .agy-model-row:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      }
+      .agy-settings .agy-model-name { grid-area: name; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+      .agy-settings .agy-model-id {
+        display: block;
+        color: var(--dsw-alias-label-secondary);
+        font: 11px/1.45 ui-monospace, Consolas, monospace;
+      }
+      .agy-settings .agy-model-limits {
+        grid-area: limits;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 4px 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      .agy-settings .agy-model-limits [data-metric='maxOutputTokens'] { grid-column: 2; }
+      .agy-settings .agy-model-limits dt { color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .agy-settings .agy-model-limits dd { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+      .agy-settings .agy-unit { color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 400; }
+      .agy-settings .agy-switch {
+        grid-area: switch;
+        justify-self: end;
+        position: relative;
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 32px;
+      }
+      .agy-settings .agy-switch-input {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        opacity: 0;
+        cursor: pointer;
+      }
+      .agy-settings .agy-switch-track {
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        width: 34px;
+        height: 20px;
+        padding: 2px;
+        border: 1px solid var(--dsw-alias-border-l4);
+        border-radius: 999px;
+        background: var(--dsw-alias-bg-overlay);
+        pointer-events: none;
+      }
+      .agy-settings .agy-switch-track::before {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: var(--dsw-alias-label-secondary);
+        content: '';
+      }
+      .agy-settings .agy-switch-input:checked + .agy-switch-track { background: var(--dsw-alias-button-primary-fill); }
+      .agy-settings .agy-switch-input:checked + .agy-switch-track::before {
+        translate: 14px 0;
+        background: var(--dsw-alias-label-primary-foreground);
+      }
+      .agy-settings .agy-switch-input:is(:disabled, [aria-disabled='true']) { cursor: default; }
+      .agy-settings .agy-switch-input:is(:disabled, [aria-disabled='true']) + .agy-switch-track { opacity: .6; }
+      .agy-settings .agy-model-status {
+        display: grid;
+        gap: 5px;
+        padding: 9px 16px;
+        border-top: 1px solid var(--dsw-alias-border-l2);
+        color: var(--dsw-alias-label-secondary);
+        font-size: 12px;
+      }
+      .agy-settings .agy-row-error { grid-column: 1 / -1; }
+      .agy-settings .agy-error { color: var(--dsw-alias-state-error-primary); }
+      .agy-settings .agy-tip {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--dsw-alias-interactive-bg-hover);
+      }
+      .agy-settings .agy-tip strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+      .agy-settings .agy-refresh-icon { font-size: 17px; line-height: 1; }
+      @container agy-settings (max-width: 470px) {
+        .agy-settings .agy-model-row {
+          grid-template-columns: minmax(0, 1fr) 44px;
+          grid-template-areas: 'name switch';
+          column-gap: 8px;
+        }
+        .agy-settings .agy-model-row:has(.agy-model-limits) { grid-template-areas: 'name switch' 'limits limits'; }
+        .agy-settings .agy-model-limits { max-width: 212px; }
+      }
+      @media (forced-colors: active) {
+        .agy-settings .agy-switch-input { opacity: 1; inset: auto; position: static; width: auto; height: auto; }
+        .agy-settings .agy-switch-track { display: none; }
+      }
+    `
+    const button = (label, props, icon) => h('button', { type: 'button', className: 'agy-button', ...props }, icon, label)
+    const message = (text, error = false, className = 'agy-note') => h('p', {
+      role: error ? 'alert' : 'status', className: error ? `${className} agy-error` : className,
+    }, text)
 
     function unwrap(result) {
       if (!result.ok) throw Object.assign(new Error(result.error.code), { code: result.error.code })
@@ -140,35 +339,29 @@ window.__ModuleLoader__.load({
     function bindOperations(ctx) {
       const api = ctx.remote.antigravity
       const settings = ctx.remote.settings
-      const llm = ctx.remote.llm
-      async function readSettings(provider) {
-        if (!provider) {
-          const directory = unwrap(await llm.listConfigurableProviders())
-          provider = directory.find(item => item.provider === 'antigravity')
-          if (!provider) throw new Error('settings/missing-provider')
-        }
+      async function readSettings(ns) {
+        ns ??= unwrap(await api.settingsNamespace())
         const { namespaces, writable } = unwrap(await settings.describe())
-        const view = namespaces.find(item => item.ns === provider.settingsNs)
+        const view = namespaces.find(item => item.ns === ns)
         if (!view) throw new Error('settings/missing-namespace')
-        return { provider, view, writable }
+        return { view, writable }
       }
-      function disabledIds(provider, view) {
-        const profile = provider.settingsPath.reduce((value, key) => value?.[key], view.value)
-        return profile?.disabledModels ?? []
+      function disabledIds(view) {
+        return view?.value?.disabledModels ?? []
       }
       async function setEnabled(snapshot, id, enabled) {
-        const { provider } = snapshot
+        const ns = snapshot.view.ns
         for (let attempt = 0; ; attempt++) {
           if (!snapshot.writable) throw new Error('settings/read-only')
-          const disabled = new Set(disabledIds(provider, snapshot.view))
+          const disabled = new Set(disabledIds(snapshot.view))
           if (disabled.has(id) === !enabled) return snapshot
           if (enabled) disabled.delete(id)
           else disabled.add(id)
-          const op = { op: 'set', path: [...provider.settingsPath, 'disabledModels'], value: [...disabled] }
-          const result = await settings.mutate(provider.settingsNs, [op], snapshot.view.revision)
-          if (result.ok) return { provider, writable: true, view: result.value }
+          const op = { op: 'set', path: ['disabledModels'], value: [...disabled] }
+          const result = await settings.mutate(ns, [op], snapshot.view.revision)
+          if (result.ok) return { writable: true, view: result.value }
           if (result.error.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error.code)
-          snapshot = await readSettings(provider)
+          snapshot = await readSettings(ns)
         }
       }
       return {
@@ -183,10 +376,33 @@ window.__ModuleLoader__.load({
 
     // The browser owns the attempt ID before either begin or cancel reaches the Host.
     function Login({ ops, t, onSuccess }) {
+      const heading = useId()
+      const section = useRef(null)
+      const signIn = useRef(null)
+      const signInLink = useRef(null)
+      const cancelAction = useRef(null)
+      const carryFocus = useRef(false)
       const active = useRef(null)
       const secret = useRef(null)
-      const [phase, setPhase] = useState('idle')
+      const [phase, changePhase] = useState('idle')
       const [error, setError] = useState(null)
+      function setPhase(next) {
+        const card = section.current
+        if (card) {
+          const { activeElement, body } = card.ownerDocument
+          carryFocus.current = card.contains(activeElement) || (carryFocus.current && activeElement === body)
+        }
+        changePhase(next)
+      }
+      useEffect(() => {
+        if (!carryFocus.current || phase === 'cancelling') return
+        carryFocus.current = false
+        const card = section.current
+        if (!card || card.ownerDocument.activeElement !== card.ownerDocument.body) return
+        if (phase === 'paste') (error === 'invalidCode' ? secret.current : signInLink.current)?.focus()
+        else if (phase === 'starting' || phase === 'submitting') cancelAction.current?.focus()
+        else signIn.current?.focus()
+      }, [phase, error])
       function clearSecrets(attempt) {
         if (secret.current) secret.current.value = ''
         attempt.url = undefined
@@ -300,27 +516,41 @@ window.__ModuleLoader__.load({
         catch (err) { if (active.current === attempt) setError(authMessage(err, 'cancelFailed')) }
         if (active.current === attempt) { release(attempt); setPhase('idle') }
       }
-      return h('div', { style: stack },
-        phase === 'idle' || phase === 'signedIn' ? h('div', { style: actions }, button(t('login'), { onClick: begin })) : null,
-        ['starting', 'submitting', 'cancelling'].includes(phase) ? message(t(phase)) : null,
-        phase === 'signedIn' ? message(t('signedIn')) : null,
-        phase === 'paste' ? h('form', { onSubmit: submit, style: stack },
-          h('div', null, h('a', { href: active.current.url, target: '_blank', rel: 'noopener noreferrer' }, t('open'))),
-          h('p', { style: note }, t('expiresAt'), ' ', h('time', { dateTime: new Date(active.current.expiresAt).toISOString() }, new Date(active.current.expiresAt).toLocaleTimeString())),
-          h('label', { style: stack }, t('paste'), h('input', { type: 'password', autoComplete: 'off', spellCheck: false, required: true, ref: secret, style: control })),
-          h('div', { style: actions }, button(t('submit'), { type: 'submit' }), button(t('cancel'), { onClick: cancel }))) : null,
-        phase === 'starting' || phase === 'submitting' ? h('div', { style: actions }, button(t('cancel'), { onClick: cancel })) : null,
-        error ? message(t(error), true) : null)
+      const idle = phase === 'idle' || phase === 'signedIn'
+      const pending = ['starting', 'submitting', 'cancelling'].includes(phase)
+      const errorId = `${heading}-error`
+      return h('section', { className: 'agy-card agy-account', 'aria-labelledby': heading, ref: section },
+        h('div', { className: 'agy-toolbar' },
+          h('div', { className: 'agy-account-copy' },
+            h('h4', { className: 'agy-item-heading', id: heading }, t('account')),
+            h('p', { className: 'agy-note', role: 'status' },
+              phase === 'signedIn' ? t('signedIn') : pending ? t(phase) : t('accountHelp'))),
+          idle ? button(t(phase === 'signedIn' ? 'signInAgain' : 'login'), { onClick: begin, ref: signIn, 'data-primary': phase === 'idle' ? '' : undefined }) : null,
+          phase === 'starting' || phase === 'submitting' ? button(t('cancel'), { onClick: cancel, ref: cancelAction }) : null),
+        phase === 'paste' ? h('form', { onSubmit: submit, className: 'agy-login-form' },
+          h('div', null, h('a', {
+            className: 'agy-link', href: active.current.url, target: '_blank', rel: 'noopener noreferrer', ref: signInLink,
+          }, t('open'))),
+          h('p', { className: 'agy-note' }, t('expiresAt'), ' ', h('time', { dateTime: new Date(active.current.expiresAt).toISOString() }, new Date(active.current.expiresAt).toLocaleTimeString())),
+          h('label', { className: 'agy-login-label' }, t('paste'), h('input', {
+            className: 'agy-input', type: 'password', autoComplete: 'off', spellCheck: false, required: true, ref: secret,
+            'aria-invalid': error === 'invalidCode' || undefined,
+            'aria-describedby': error === 'invalidCode' ? errorId : undefined,
+          })),
+          h('div', { className: 'agy-actions' }, button(t('submit'), { type: 'submit', 'data-primary': '' }), button(t('cancel'), { onClick: cancel }))) : null,
+        error ? h('p', { id: errorId, role: 'alert', className: 'agy-note agy-error' }, t(error)) : null)
     }
 
     function Models({ ops, t, refreshKey }) {
-      const [catalog, setCatalog] = useState([])
+      const heading = useId()
+      const [catalog, setCatalog] = useState(null)
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(true)
+      const [settingsLoading, setSettingsLoading] = useState(true)
       const [saving, setSaving] = useState(false)
       const [catalogError, setCatalogError] = useState(false)
       const [settingsError, setSettingsError] = useState(false)
-      const [saveError, setSaveError] = useState(false)
+      const [saveError, setSaveError] = useState(null)
       const [refreshCount, setRefreshCount] = useState(0)
       const saveLock = useRef(false)
       const lastManualRefresh = useRef(0)
@@ -336,7 +566,9 @@ window.__ModuleLoader__.load({
               setSettingsError(false)
             }
           } catch { if (live && read === request) setSettingsError(true) }
+          finally { if (live && read === request) setSettingsLoading(false) }
         }
+        setSettingsLoading(true)
         const stop = ops.watchSettings(refreshSettings)
         void refreshSettings()
         return () => { live = false; stop() }
@@ -353,53 +585,88 @@ window.__ModuleLoader__.load({
         return () => { live = false }
       }, [ops, refreshCount, refreshKey])
       async function persist(id, enabled) {
-        if (saveLock.current || !snapshot?.writable || settingsError) return
+        if (saveLock.current || !snapshot?.writable || settingsError || settingsLoading) return
         saveLock.current = true
         setSaving(true)
-        setSaveError(false)
+        setSaveError(null)
         try {
           const next = await ops.setEnabled(snapshot, id, enabled)
           setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
-        } catch { setSaveError(true) }
+        } catch { setSaveError(id) }
         finally { saveLock.current = false; setSaving(false) }
       }
-      const disabled = new Set(snapshot ? ops.disabledIds(snapshot.provider, snapshot.view) : [])
-      const switchesKnown = Boolean(snapshot && !settingsError)
+      const disabled = new Set(ops.disabledIds(snapshot?.view))
+      const switchesKnown = Boolean(snapshot && !settingsError && !settingsLoading)
       const canToggle = switchesKnown && snapshot.writable
-      const catalogLoaded = !loading && !catalogError
-      const rows = new Map(catalog.map(model => [model.id, model]))
+      const catalogLoaded = !loading && !catalogError && catalog !== null
+      const rows = new Map(catalog?.map(model => [model.id, model]))
       for (const id of disabled) if (!rows.has(id)) rows.set(id, { id, name: id, unavailable: true })
-      const limit = (key, tokens) => tokens === undefined ? null : h('span', { style: note }, `${t(key)}: ${tokens.toLocaleString()}`)
-      return h('fieldset', { style: { ...stack, margin: 0, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 } },
-        h('legend', null, t('models')),
-        catalog.length > 0 && canToggle ? h('p', { style: note }, t('changes')) : null,
-        canToggle && catalogLoaded && catalog.length > 0 && catalog.every(model => disabled.has(model.id)) ? message(t('allOff')) : null,
-        ...Array.from(rows.values(), ({ id, name, contextWindow, maxOutputTokens, unavailable }) => h('div', { key: id, style: actions },
-          h('label', { title: id, style: actions }, switchesKnown ? h('input', {
-            type: 'checkbox', role: 'switch', checked: !disabled.has(id), disabled: saving || !canToggle,
-            onChange: event => { void persist(id, event.target.checked) },
-          }) : null, name, name !== id && h('code', { style: { ...note, overflowWrap: 'anywhere' } }, id)),
-          unavailable && catalogLoaded ? h('small', { style: note }, t('unavailable')) : null,
-          limit('contextWindow', contextWindow), limit('maxOutputTokens', maxOutputTokens))),
-        loading ? message(t('loading')) : null,
-        catalogLoaded && catalog.length === 0 ? message(t('empty')) : null,
-        catalogError ? message(t('loadFailed'), true) : null,
-        settingsError ? message(t('settingsFailed'), true) : null,
-        snapshot && !snapshot.writable ? message(t('readOnly')) : null,
-        saveError ? message(t('saveFailed'), true) : null,
-        saving ? message(t('saving')) : null,
-        h('div', { style: actions }, button(t('refresh'), { disabled: saving || loading, onClick: () => { setSaveError(false); setRefreshCount(n => n + 1) } })))
+      const enabledCount = catalog?.filter(model => !disabled.has(model.id)).length
+      const showCount = switchesKnown && catalogLoaded && catalog.length > 0
+      const modelStatus = [
+        loading && message(t('loading')),
+        settingsLoading && !loading && message(t('settingsLoading')),
+        catalogLoaded && catalog.length === 0 && message(t('empty')),
+        catalogError && message(t(catalog === null ? 'loadFailed' : 'refreshFailed'), true),
+        settingsError && message(t('settingsFailed'), true),
+        snapshot && !snapshot.writable && message(t('readOnly')),
+        canToggle && showCount && enabledCount === 0 && message(t('allOff')),
+        saveError !== null && !rows.has(saveError) && message(t('saveFailed'), true),
+      ].filter(Boolean)
+      const refreshBlocked = loading || saving || settingsLoading
+      function refresh() {
+        if (refreshBlocked || saveLock.current) return
+        setSaveError(null)
+        setRefreshCount(n => n + 1)
+      }
+      function limit(key, tokens) {
+        if (tokens === undefined) return null
+        return h('div', { 'data-metric': key },
+          h('dt', null, t(key)), h('dd', null, tokens.toLocaleString(), ' ', h('span', { className: 'agy-unit' }, t('tokens'))))
+      }
+      let summary
+      if (saving) summary = t('saving')
+      else if (showCount) {
+        summary = t('enabledCount').replace('{enabled}', enabledCount.toLocaleString()).replace('{total}', catalog.length.toLocaleString())
+      }
+      return h('section', { className: 'agy-card', 'aria-labelledby': heading },
+        h('header', { className: 'agy-model-header' },
+          h('div', { className: 'agy-toolbar' },
+            h('div', { className: 'agy-actions' },
+              h('h4', { className: 'agy-item-heading', id: heading }, t('models')),
+              h('span', { role: 'status', className: summary ? 'agy-count' : undefined }, summary)),
+            button(t('refresh'), { 'aria-disabled': refreshBlocked || undefined, onClick: refresh },
+              h('span', { className: 'agy-refresh-icon', 'aria-hidden': true }, '↻'))),
+          catalog?.length > 0 && canToggle ? h('p', { className: 'agy-note' }, t('changes')) : null),
+        modelStatus.length > 0 ? h('div', { className: 'agy-model-status' }, ...modelStatus) : null,
+        rows.size > 0 ? h('ul', { className: 'agy-models', role: 'list' },
+          Array.from(rows.values(), ({ id, name, contextWindow, maxOutputTokens, unavailable }) => h('li', { key: id, className: 'agy-model-row' },
+            h('div', { className: 'agy-model-name' }, name,
+              name !== id ? h('code', { className: 'agy-model-id' }, id) : null,
+              unavailable && catalogLoaded ? h('p', { className: 'agy-note' }, t('unavailable')) : null),
+            contextWindow !== undefined || maxOutputTokens !== undefined ? h('dl', { className: 'agy-model-limits' },
+              limit('contextWindow', contextWindow), limit('maxOutputTokens', maxOutputTokens)) : null,
+            snapshot ? h('div', { className: 'agy-switch' },
+              h('input', {
+                type: 'checkbox', role: 'switch', className: 'agy-switch-input', 'aria-label': name,
+                checked: !disabled.has(id), disabled: !snapshot.writable, 'aria-disabled': (saving || !switchesKnown) || undefined,
+                onClick: event => { if (!canToggle || saveLock.current) event.preventDefault() },
+                onChange: event => { void persist(id, event.target.checked) },
+              }), h('div', { className: 'agy-switch-track', 'aria-hidden': true })) : null,
+            saveError === id ? message(t('saveFailed'), true, 'agy-note agy-row-error') : null))) : null)
     }
 
     function SettingsPage({ ops, t }) {
       const [refreshKey, setRefreshKey] = useState(0)
-      return h('section', { style: stack },
-        h('h3', { style: { margin: 0 } }, t('pageTitle')),
+      return h('section', { className: 'agy-settings' },
+        h('style', null, settingsStyles),
+        h('h3', { className: 'agy-title' }, t('pageTitle')),
         h(Login, { ops, t, onSuccess: () => setRefreshKey(n => n + 1) }),
-        h(Models, { ops, t, refreshKey }))
+        h(Models, { ops, t, refreshKey }),
+        h('p', { className: 'agy-tip agy-note' }, h('strong', null, t('imageTitle')), ' · ', t('imageTip')))
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'],
+      inject: ['slots', 'locale', 'remote', 'remote.settings'],
       async apply(ctx) {
         ctx.effect(() => ctx.locale.register(telemetryLocale, telemetryDictionaries), 'Antigravity telemetry translations')
         ctx.slots.inject(telemetrySlot, () => ctx.slots.register({

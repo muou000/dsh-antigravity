@@ -8,14 +8,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { apply, Config } from '../index.js'
 
-function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapter, attachments = {}, sessions } = {}) {
+function contextFor({ failRemoteRegistration = false, subprocess = {}, onAdapter, attachments = {}, sessions } = {}) {
   const disposed = []
   const ctx = {
     subprocess,
     attachments,
     sessions,
     // The Remote contract is tested separately with a real Cordis scope.
-    plugin() {},
+    plugin() { if (failRemoteRegistration) throw new Error('registration rejected') },
     inject() {}, // Optional session projections are tested in telemetry.test.js.
     fiber: { entry: { options: { id: 'muou000/dsh-antigravity' } } },
     llm: {
@@ -25,11 +25,7 @@ function contextFor({ failProviderRegistration = false, subprocess = {}, onAdapt
         onAdapter?.(adapter)
         return () => disposed.push('adapter')
       },
-      registerConfigurableProviders(entries) {
-        assert.equal(entries[0].provider, 'antigravity')
-        if (failProviderRegistration) throw new Error('registration rejected')
-        return () => disposed.push('providers')
-      },
+      registerConfigurableProviders() { assert.fail('the dedicated settings tab does not need a generic editor') },
     },
   }
   return { ctx, disposed }
@@ -166,17 +162,17 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
   }
 }
 
-test('apply disposes the adapter and configurable-provider registrations', () => {
+test('apply registers and disposes the adapter without adding a generic Models editor', () => {
   const { ctx, disposed } = contextFor()
   const cleanup = apply(ctx, {})
 
   assert.equal(typeof cleanup, 'function')
   cleanup()
-  assert.deepEqual(disposed, ['providers', 'adapter'])
+  assert.deepEqual(disposed, ['adapter'])
 })
 
-test('apply releases the adapter if configurable-provider registration fails', () => {
-  const { ctx, disposed } = contextFor({ failProviderRegistration: true })
+test('apply releases the adapter if Remote registration fails', () => {
+  const { ctx, disposed } = contextFor({ failRemoteRegistration: true })
 
   assert.throws(() => apply(ctx, {}), /registration rejected/)
   assert.deepEqual(disposed, ['adapter'])
@@ -475,6 +471,8 @@ test('DSH prepares the default alias and dispatches it to the ACP catalog model'
   ctx.llm = new LlmRuntime(scope)
   t.after(apply(ctx, {}))
 
+  assert.deepEqual(ctx.llm.listConfigurableProviders(), [])
+  assert.deepEqual(ctx.llm.listProviders().map(provider => provider.id), ['antigravity'])
   const model = 'gemini-4-neon-high'
   const call = await ctx.llm.prepareCall({ provider: 'antigravity', model })
   assert.equal(call.config.model, model)

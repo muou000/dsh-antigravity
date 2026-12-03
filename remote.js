@@ -14,6 +14,7 @@ const id = parameter('id', codec('attemptId', z.uuidv4()))
 const result = codec('completed', z.literal(true))
 const method = (parameters, result) => ({ service, invocation: { kind: 'direct' }, parameters, result })
 const remote = createTypertRemoteInfo({ package: packageName, methods: {
+  'antigravity/settingsNamespace': method([], codec('settingsNamespace', z.string().min(1))),
   'antigravity/models': method([parameter('refresh', codec('refresh', z.boolean()))],
     codec('models', z.array(z.strictObject({
       id: z.string(), name: z.string(),
@@ -53,13 +54,21 @@ async function call(ctx, operation, fallback) {
     if (error instanceof AgyLoginError && loginErrors.has(error.code)) {
       throw new RemoteError(`antigravity/${error.code.toLowerCase().replaceAll('_', '-')}`, loginErrors.get(error.code), {})
     }
-    throw new RemoteError(`antigravity/${fallback}`, fallback === 'models-failed' ? 'Could not load the model catalog.' : 'Sign-in failed.', {})
+    const message = fallback === 'models-failed' ? 'Could not load the model catalog.'
+      : fallback === 'settings-unavailable' ? 'Could not locate Antigravity settings.' : 'Sign-in failed.'
+    throw new RemoteError(`antigravity/${fallback}`, message, {})
   }
 }
 
 export function registerAntigravityRemote(ctx, operations) {
   return ctx.plugin(class AntigravityRemote extends TypertRemoteService {
     constructor(ctx) { super(ctx, service) }
+    settingsNamespace() {
+      return call(this.ctx, () => {
+        if (!operations.settingsNamespace) throw new Error('No settings namespace')
+        return operations.settingsNamespace
+      }, 'settings-unavailable')
+    }
     models(refresh) { return call(this.ctx, () => operations.models(refresh), 'models-failed') }
     beginLogin(id) { return call(this.ctx, peer => operations.beginLogin(peer.id, id, peer.signal), 'login-failed') }
     submitLogin(id, value) { return call(this.ctx, peer => operations.submitLogin(peer.id, id, value), 'login-failed') }
