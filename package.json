@@ -1,6 +1,6 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Antigravity ACP model provider for DeepSeek Harness",
   "type": "module",
   "exports": {
