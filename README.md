@@ -18,6 +18,8 @@
 
 子代理接收一条独立任务描述，使用父会话当前工作目录，按照 Antigravity 自己的权限规则执行任务。插件请求 Antigravity 的终端沙箱，拒绝普通任务中需要额外授权的 ACP 请求。沙箱的可用性和实际边界由 Antigravity CLI 与操作系统决定。[Google 沙箱文档](https://antigravity.google/docs/sandbox/)
 
+Windows 上的 WSL 共享工作区由 Windows 版 `agy` 提供模型服务。插件从 Windows 本地目录启动 `agy` 以复用主机登录，并将 WSL 共享路径作为 ACP 会话的工作目录。
+
 ## 设置
 
 - **连接诊断**显示 `agy` 是否可用、CLI 版本和模型目录来源。目录优先使用 ACP 会话宣布的模型，回退列表仅用于管理显示，运行时仍检查 ACP 实际给出的模型。

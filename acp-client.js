@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { agyProcessCwd } from './agy-cwd.js'
 
 const PROTOCOL_VERSION = 1
 const DEFAULT_TIMEOUT_MS = 180_000
@@ -218,7 +219,7 @@ export async function startAcpClient(subprocess, {
     const executable = await subprocess.resolveExecutable('agy', undefined, signal)
     if (signal?.aborted) throw aborted()
     handle = subprocess.spawn({
-      argv: [executable, 'acp', ...args], cwd, graceMs,
+      argv: [executable, 'acp', ...args], cwd: agyProcessCwd(cwd), graceMs,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 2048 } },
     })
   } catch (error) {

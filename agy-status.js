@@ -1,3 +1,5 @@
+import { agyProcessCwd } from './agy-cwd.js'
+
 const VERSION = /^v?(\d+\.\d+\.\d+(?:-[\w.-]+)?)$/
 const TIMEOUT_MS = 10_000
 const CACHE_MS = 60_000
@@ -13,7 +15,7 @@ async function query(subprocess, executable, cwd, args, signal) {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
   requestSignal.throwIfAborted()
   const handle = subprocess.spawn({
-    argv: [executable, ...args], cwd, signal: requestSignal, graceMs: 1_000,
+    argv: [executable, ...args], cwd: agyProcessCwd(cwd), signal: requestSignal, graceMs: 1_000,
     stdio: { stdin: 'ignore', stdout: { maxBytes: 256 * 1024 }, stderr: { maxBytes: 16 * 1024 } },
   })
   let onAbort

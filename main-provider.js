@@ -2,6 +2,7 @@ import { resolve as resolvePath, isAbsolute, basename, dirname, extname } from '
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { createInterface } from 'node:readline'
+import { agyProcessCwd } from './agy-cwd.js'
 import { randomUUID } from 'node:crypto'
 import manifest from './package.json' with { type: 'json' }
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -353,7 +354,7 @@ async function spawnAcp(subprocess, cwd, signal, args = []) {
   const executable = await subprocess.resolveExecutable('agy', undefined, signal)
   const handle = subprocess.spawn({
     argv: [executable, 'acp', ...args],
-    cwd,
+    cwd: agyProcessCwd(cwd),
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
     graceMs: SHUTDOWN_GRACE_MS,
     signal,
@@ -365,7 +366,7 @@ async function runModels(subprocess, cwd) {
   const executable = await subprocess.resolveExecutable('agy')
   const handle = subprocess.spawn({
     argv: [executable, 'models'],
-    cwd,
+    cwd: agyProcessCwd(cwd),
     stdio: {
       stdin: 'ignore',
       stdout: { maxBytes: 4 * 1024 * 1024 },

@@ -463,6 +463,39 @@ test('prepared calls use their own DSH session workspace and ignore legacy profi
   assert.deepEqual(lookups, ['agy', 'agy', 'agy', 'agy'])
 })
 
+test('Windows chat starts the ACP worker locally and keeps the WSL workspace for the session', { skip: process.platform !== 'win32' }, async t => {
+  const wslWorkspaces = [
+    String.raw`\\wsl.localhost\Ubuntu\home\user\project`,
+    String.raw`\\wsl$\Ubuntu\home\user\project`,
+    String.raw`\\?\UNC\WSL.LOCALHOST\Ubuntu\home\user\project`,
+  ]
+  const sessionDirs = []
+  const launches = []
+  const subprocess = acpSubprocess({
+    async onSessionNew({ cwd, mcpServers }) {
+      if (!mcpServers.length) return
+      sessionDirs.push(cwd)
+      await discoverTools(mcpServers[0])
+    },
+  })
+  const spawn = subprocess.spawn
+  subprocess.spawn = options => {
+    if (options.argv.includes('--process-per-session')) launches.push(options.cwd)
+    return spawn(options)
+  }
+  const sessions = new Map(wslWorkspaces.map(cwd => [cwd, { header: { cwd } }]))
+  let adapter
+  const { ctx } = contextFor({ subprocess, sessions, onAdapter: value => { adapter = value } })
+  t.after(apply(ctx, {}))
+
+  for (const sessionId of wslWorkspaces) {
+    const chunks = await turn(adapter, { sessionId, tools: [marker] })
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+  }
+  assert.deepEqual(launches, wslWorkspaces.map(() => process.cwd()))
+  assert.deepEqual(sessionDirs, wslWorkspaces)
+})
+
 test('cancelling a catalog waiter settles preparation and streaming while discovery continues', async t => {
   const subprocess = acpSubprocess()
   const gate = Promise.withResolvers()

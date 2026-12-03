@@ -253,6 +253,21 @@ test('each delegation opens a fresh session and sends its full task once without
   assert.equal(f.agy.runs.length, 2)
 })
 
+test('Windows delegation starts agy locally and sends the WSL workspace to ACP', { skip: process.platform !== 'win32' }, async t => {
+  const cwd = String.raw`\\wsl.localhost\Ubuntu\home\user\project`
+  const f = mounted(t, {
+    onSessionNew(proc) {
+      if (proc.options.cwd === cwd) return authError
+    },
+  })
+  assert.deepEqual(await f.run('Inspect the project structure.', { cwd }), {
+    stopReason: 'completed', output: [text('OK')],
+  })
+  const [proc] = f.agy.runs
+  assert.equal(proc.options.cwd, process.cwd())
+  assert.deepEqual(messages(proc, 'session/new')[0].params, { cwd, mcpServers: [] })
+})
+
 test('multiple native tool updates stay within one prompt and ACP permission defaults to denial', async t => {
   const decisions = []
   const f = mounted(t, {

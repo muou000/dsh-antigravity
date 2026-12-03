@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import { agyProcessCwd } from './agy-cwd.js'
 
 const MAX_VALUE_LENGTH = 16 * 1024
 const OAUTH_PATHS = new Set(['/o/oauth2/auth', '/o/oauth2/v2/auth'])
@@ -83,7 +84,7 @@ async function scanOutput(stream, onUrl, active) {
 
 /** Start `agy acp --login`. The caller owns the returned session until it exits or is cancelled. */
 export async function beginBrowserLogin(subprocess, config = {}, options = {}) {
-  const cwd = resolve(config.cwd?.trim() || process.cwd())
+  const cwd = agyProcessCwd(resolve(config.cwd?.trim() || process.cwd()))
   const graceMs = config.shutdownGraceMs ?? 5000
   const timeoutMs = options.timeoutMs ?? config.requestTimeoutMs ?? 180000
   const cancellation = new AbortController()
