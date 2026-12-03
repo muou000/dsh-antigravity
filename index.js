@@ -9,10 +9,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
 import { imageRequest } from './image-request.js'
-import { registerTelemetry } from './telemetry.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
+import { ConversationPool, checkpoint, conversationRoute } from './acp-reuse.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
@@ -219,6 +219,7 @@ class AcpClient {
     this.nextId = 1
     this.pending = new Map()
     this.closed = false
+    this.disconnected = false
     this.updateHandler = undefined
     this.stderrTail = ''
     this.lines = undefined
@@ -297,6 +298,7 @@ class AcpClient {
   }
 
   failAll(error) {
+    this.disconnected = true
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
       pending.reject(error)
@@ -318,7 +320,7 @@ class AcpClient {
   }
 
   request(method, params, timeoutMs = this.timeoutMs) {
-    if (this.closed) return Promise.reject(new Error('agy acp is closed'))
+    if (this.closed || this.disconnected) return Promise.reject(new Error('agy acp is closed'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -607,6 +609,55 @@ async function waitForCatalog(catalog, signal) {
   }
 }
 
+// A clean end_turn can be continued only when the upstream transcript contains
+// exactly the conversation represented by DSH. Ignore informational events.
+function configSelection(options, overrides = {}) {
+  if (!Array.isArray(options) || !options.length) return undefined
+  const selection = []
+  for (const option of options) {
+    const id = option?.id
+    const value = Object.hasOwn(overrides, id) ? overrides[id] : option?.currentValue ?? option?.value
+    if (typeof id !== 'string' || value == null) return undefined
+    selection.push([id, value])
+  }
+  selection.sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify(selection)
+}
+
+function changesSession(resource, update, idle = false) {
+  const kind = update?.sessionUpdate
+  if (kind === 'config_option_update') {
+    // agy 1.5.23 broadcasts the current model, effort and mode at prompt start.
+    const selection = configSelection(update.configOptions ?? update.config_options)
+    return !selection || selection !== resource.selection
+  }
+  if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') return idle || update.content?.type !== 'text'
+  return !['usage_update', 'available_commands_update', 'session_info_update'].includes(kind)
+}
+
+// Do not keep the previous stream closure (messages, chunks, attachments) in the pool.
+function watchIdle(resource) {
+  resource.client.permissionHandler = undefined
+  resource.client.updateHandler = params => {
+    if (params?.sessionId === resource.sessionId && changesSession(resource, params.update, true)) resource.dirty = true
+  }
+}
+
+async function closeConversation({ client, sessionId, closeSupported, bridge }) {
+  if (bridge) {
+    bridge.disarm()
+    await bridge.close()
+  }
+  if (client) {
+    client.updateHandler = undefined
+    client.permissionHandler = undefined
+    if (sessionId && closeSupported && !client.disconnected) {
+      try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
+    }
+    try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
+  }
+}
+
 const CATALOG_RETRY_DELAY_MS = 1000
 
 class AntigravityAdapter extends LlmAdapter {
@@ -616,10 +667,12 @@ class AntigravityAdapter extends LlmAdapter {
     this.attachments = attachments
     this.sessions = sessions
     this.config = config
+    this.conversations = new ConversationPool(closeConversation)
     this.refreshCatalog()
   }
 
   refreshCatalog() {
+    this.conversations.clear()
     this.catalog = undefined
     this.catalogFor()
   }
@@ -717,21 +770,122 @@ class AntigravityAdapter extends LlmAdapter {
     return info
   }
 
+  async openConversation(resource, options, cwd, model, catalogModel, description, onUpdate) {
+    const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false'] : []
+    const { client } = await spawnAcp(this.subprocess, cwd, resource.controller.signal, args)
+    resource.client = client
+    let latestConfigOptions
+    client.updateHandler = params => {
+      if (params?.sessionId === resource.sessionId && params.update?.sessionUpdate === 'config_option_update') {
+        const values = params.update.configOptions ?? params.update.config_options
+        if (Array.isArray(values)) latestConfigOptions = values
+      }
+      onUpdate(params)
+    }
+    const initialized = await client.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        auth: { terminal: false },
+      },
+      clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
+    })
+    if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
+      throw new LlmError(
+        `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
+        'INVALID_RESPONSE',
+      )
+    }
+    const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
+    resource.supportsImages = promptCapabilities?.image === true
+
+    if (!description && options.tools?.length) {
+      resource.bridge = await openToolBridge(options.tools)
+    }
+    let created
+    try {
+      created = await client.request('session/new', {
+        cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
+      })
+    } catch (error) {
+      if (/authentication required/i.test(String(error?.message ?? error))) {
+        throw new LlmError(
+          'Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry.',
+          'AUTH',
+        )
+      }
+      throw error
+    }
+    const sessionId = created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new LlmError('Antigravity ACP returned no session ID', 'INVALID_RESPONSE')
+    }
+    resource.sessionId = sessionId
+    resource.closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
+
+    const selectedEffort = options.reasoningEffort
+    let selectedModel = catalogModel?.id ?? model
+    if (!catalogModel && model === DEFAULT_MODEL) {
+      // CLI discovery lists IDs but cannot identify the session's current model.
+      const selector = findModelOption(created?.configOptions)
+      const liveModel = this.routeModel(model, {
+        models: optionValues(selector).map(entry => modelFromOption(entry)),
+        defaultModelId: selector?.currentValue ?? selector?.value,
+      })
+      selectedModel = liveModel?.id ?? model
+    }
+    const selectedOption = modelOption(created?.configOptions, selectedModel)
+    if (!selectedOption) {
+      throw new LlmError(
+        `Antigravity ACP does not expose a model selector for the requested model ${selectedModel}`,
+        'MODEL_UNSUPPORTED',
+      )
+    }
+    latestConfigOptions = undefined
+    const modelResult = await client.request('session/set_config_option', {
+      sessionId,
+      configId: selectedOption.id,
+      value: selectedModel,
+    })
+    resource.selectedModel = selectedModel
+    resource.modelReady = true
+    const activeConfigOptions = Array.isArray(modelResult?.configOptions)
+      ? modelResult.configOptions
+      : Array.isArray(latestConfigOptions) ? latestConfigOptions : created?.configOptions
+
+    const selected = { [selectedOption.id]: selectedModel }
+    let effectiveOptions = activeConfigOptions
+    if (selectedEffort !== undefined) {
+      const effortOption = findReasoningOption(activeConfigOptions)
+      const effortValue = String(selectedEffort)
+      const supportedEffort = optionValues(effortOption).some(value => value.value === effortValue)
+      if (!effortOption || !supportedEffort) {
+        throw new LlmError(
+          `Antigravity ACP does not expose reasoning effort ${effortValue} for model ${selectedModel}`,
+          'UNSUPPORTED_REASONING_EFFORT',
+        )
+      }
+      latestConfigOptions = undefined
+      const effortResult = await client.request('session/set_config_option', {
+        sessionId,
+        configId: effortOption.id,
+        value: effortValue,
+      })
+      selected[effortOption.id] = effortValue
+      effectiveOptions = effortResult?.configOptions ?? latestConfigOptions ?? activeConfigOptions
+    }
+    resource.selection = configSelection(effectiveOptions, selected)
+  }
+
   async *stream(options, catalog) {
     if (options.signal?.aborted) {
       yield { type: 'finish', reason: finishFor('cancelled', true) }
       return
     }
-    let client
-    let sessionId
-    let latestConfigOptions
-    let bridge
-    let toolCalls
-    let closeSupported = false
+    let call, cursor, detachAbort, imageCwd, nativeImages
     let cancelled = false
-    let abortHandler
-    let imageCwd
-    let nativeImages
+    let toolCalls
     try {
       const description = imageRequest(options)
       const state = await waitForCatalog(catalog ?? this.catalogFor(), options.signal)
@@ -740,147 +894,71 @@ class AntigravityAdapter extends LlmAdapter {
       options.signal?.throwIfAborted()
       if (description) imageCwd = await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-image-'))
       const cwd = imageCwd ?? this.workspaceFor(options.sessionId)
-      const imageArgs = description ? ['--agent', 'image-generator', '--include-default-customizations=false'] : []
-      const spawned = await spawnAcp(this.subprocess, cwd, options.signal, imageArgs)
-      client = spawned.client
+      const reusable = !description && options.purpose == null && catalogModel && options.messages?.length
+      const key = reusable ? options.sessionId : undefined
+      call = this.conversations.begin(key, key && conversationRoute(options, cwd, catalogModel.id), options)
+      const resource = call.resource
       const updates = new AsyncQueue()
       const readUsage = createUsageReader()
       let context
-      let observeUsage
-      client.updateHandler = params => {
-        if (!sessionId || params?.sessionId !== sessionId) return
+      let inPrompt = false
+      const onUpdate = params => {
+        if (!resource.sessionId || params?.sessionId !== resource.sessionId) return
         const update = params.update
         if (update?.sessionUpdate === 'usage_update') {
-          observeUsage?.(update)
+          if (resource.modelReady) {
+            readUsage(update.usage)
+            const snapshot = !description && contextOf(update)
+            if (snapshot) {
+              context = snapshot
+              this.observeContextWindow(state, resource.selectedModel, snapshot.size)
+            }
+          }
           return
         }
-        if (update?.sessionUpdate === 'config_option_update') {
-          const options = update.configOptions ?? update.config_options
-          if (Array.isArray(options)) latestConfigOptions = options
-        }
+        // Native tool/compaction activity introduces state that DSH did not commit.
+        if ((inPrompt || call.start) && changesSession(resource, update, !inPrompt)) resource.dirty = true
         updates.push({ kind: 'update', update })
       }
-      abortHandler = () => {
+      const onAbort = () => {
         cancelled = true
+        if (resource.sessionId) {
+          try { resource.client.notify('session/cancel', { sessionId: resource.sessionId }) } catch {}
+        }
+        resource.bridge?.disarm()
         updates.push({ kind: 'abort' })
-        if (sessionId) {
-          try { client.notify('session/cancel', { sessionId }) } catch {}
-        }
       }
-      options.signal?.addEventListener('abort', abortHandler, { once: true })
-
-      const initialized = await client.request('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-          auth: { terminal: false },
-        },
-        clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
-      })
-      if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
-        throw new LlmError(
-          `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
-          'INVALID_RESPONSE',
-        )
+      const abortRequest = () => resource.controller.abort()
+      resource.controller.signal.addEventListener('abort', onAbort, { once: true })
+      options.signal?.addEventListener('abort', abortRequest, { once: true })
+      detachAbort = () => {
+        options.signal?.removeEventListener('abort', abortRequest)
+        resource.controller.signal.removeEventListener('abort', onAbort)
       }
-      const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
-      const supportsImages = promptCapabilities?.image === true
-
-      if (!description && options.tools?.length) {
-        bridge = await openToolBridge(options.tools, calls => updates.push({ kind: 'tool', calls }))
-      }
-      let created
-      try {
-        created = await client.request('session/new', {
-          cwd, mcpServers: bridge ? [bridge.server] : [],
-        })
-      } catch (error) {
-        if (/authentication required/i.test(String(error?.message ?? error))) {
-          throw new LlmError(
-            'Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry.',
-            'AUTH',
-          )
-        }
-        throw error
-      }
-      sessionId = created?.sessionId
-      if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        throw new LlmError('Antigravity ACP returned no session ID', 'INVALID_RESPONSE')
-      }
-      closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
-
-      const selectedEffort = options.reasoningEffort
-      let selectedModel = catalogModel?.id ?? model
-      if (!catalogModel && model === DEFAULT_MODEL) {
-        // CLI discovery lists IDs but cannot identify the session's current model.
-        const selector = findModelOption(created?.configOptions)
-        const liveModel = this.routeModel(model, {
-          models: optionValues(selector).map(entry => modelFromOption(entry)),
-          defaultModelId: selector?.currentValue ?? selector?.value,
-        })
-        selectedModel = liveModel?.id ?? model
-      }
-      const selectedOption = modelOption(created?.configOptions, selectedModel)
-      if (!selectedOption) {
-        throw new LlmError(
-          `Antigravity ACP does not expose a model selector for the requested model ${selectedModel}`,
-          'MODEL_UNSUPPORTED',
-        )
-      }
-      latestConfigOptions = undefined
-      const modelResult = await client.request('session/set_config_option', {
-        sessionId,
-        configId: selectedOption.id,
-        value: selectedModel,
-      })
-      // ACP may announce the session's default window during creation or model selection.
-      // Attribute only notifications received after the exact model was acknowledged.
-      observeUsage = update => {
-        readUsage(update.usage)
-        const snapshot = !description && contextOf(update)
-        if (snapshot) {
-          context = snapshot
-          this.observeContextWindow?.(state, selectedModel, snapshot.size)
-        }
-      }
-      const activeConfigOptions = Array.isArray(modelResult?.configOptions)
-        ? modelResult.configOptions
-        : Array.isArray(latestConfigOptions) ? latestConfigOptions : created?.configOptions
-
-      if (selectedEffort !== undefined) {
-        const effortOption = findReasoningOption(activeConfigOptions)
-        const effortValue = String(selectedEffort)
-        const supportedEffort = optionValues(effortOption).some(value => value.value === effortValue)
-        if (!effortOption || !supportedEffort) {
-          throw new LlmError(
-            `Antigravity ACP does not expose reasoning effort ${effortValue} for model ${selectedModel}`,
-            'UNSUPPORTED_REASONING_EFFORT',
-          )
-        }
-        await client.request('session/set_config_option', {
-          sessionId,
-          configId: effortOption.id,
-          value: effortValue,
-        })
-      }
-
-      if (cancelled) {
-        yield { type: 'finish', reason: finishFor('cancelled', true) }
-        return
-      }
-
+      options.signal?.throwIfAborted()
+      if (!call.start) await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
+      const { client, sessionId, bridge, supportsImages, selectedModel } = resource
+      client.updateHandler = onUpdate
+      resource.controller.signal.throwIfAborted()
+      // Retained sessions already have the system prompt, tool guidance and all
+      // committed prior turns. Only encode the new user messages on this path.
+      const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
       const promptBlocks = description ? [textBlock(
         `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
       )] : await promptContent(
-        options,
+        promptOptions,
         this.attachments,
         supportsImages,
         ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
-        bridge,
+        call.start ? undefined : bridge,
       )
       if (cancelled || options.signal?.aborted) {
         yield { type: 'finish', reason: finishFor('cancelled', true) }
+        return
+      }
+      if (call.start && (resource.dirty || client.disconnected)) {
+        // No prompt has been submitted on this transport. Rebuild from DSH safely.
+        yield* this.stream(options, catalog)
         return
       }
       if (bridge && !bridge.listed) {
@@ -897,7 +975,7 @@ class AntigravityAdapter extends LlmAdapter {
           const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
           if (once) return { outcome: 'selected', optionId: once.optionId }
         }
-        bridge.arm()
+        bridge.arm(calls => updates.push({ kind: 'tool', calls }))
       } else if (description) {
         nativeImages = await createNativeImages({
           sessionId, signal: options.signal, maxBytes: this.attachments?.imageLimits?.maxImageBytes,
@@ -906,10 +984,12 @@ class AntigravityAdapter extends LlmAdapter {
           if (!cancelled && !options.signal?.aborted && params?.sessionId === sessionId) return nativeImages.permission(params)
         }
       }
+      inPrompt = true
       const promptPromise = client.request('session/prompt', {
         sessionId,
         prompt: promptBlocks,
       }).then(result => {
+        bridge?.disarm()
         updates.push({ kind: 'response', result })
         return result
       }).catch(error => {
@@ -919,13 +999,16 @@ class AntigravityAdapter extends LlmAdapter {
       const imageOutput = createImageOutput(this.attachments, options.signal)
       let nextIndex = 0
       let activeText
+      const answer = []
       let hasContent = false
       let imageCount = 0
       let response
       function endText() {
         const { index, type, text } = activeText
         activeText = undefined
-        return { type: 'block-end', index, block: { type, text } }
+        const block = { type, text }
+        if (call.retain) answer.push(block)
+        return { type: 'block-end', index, block }
       }
       function imageBlock(attachment) {
         imageCount++
@@ -978,8 +1061,9 @@ class AntigravityAdapter extends LlmAdapter {
         }
       }
 
-      observeUsage = undefined
-      client.permissionHandler = undefined
+      inPrompt = false
+      bridge?.disarm()
+      watchIdle(resource)
       if (activeText) yield endText()
       if (nativeImages && response?.stopReason === 'end_turn' && !imageCount) {
         for (const { bytes, mimeType } of await nativeImages.collect()) {
@@ -1005,8 +1089,12 @@ class AntigravityAdapter extends LlmAdapter {
           code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',
         } } }
       } else {
-        const replayState = context && finish.kind !== 'aborted' && finish.kind !== 'error'
-          ? { response: { antigravityContext: context } } : undefined
+        if (call.retain && !resource.dirty && !imageCount && !toolCalls && response?.stopReason === 'end_turn' && finish.kind === 'stop') {
+          cursor = checkpoint(options.messages, answer)
+        }
+        const metadata = { ...(context && { antigravityContext: context }), ...(cursor && { antigravityTurn: cursor.receipt }) }
+        const replayState = (context || cursor) && finish.kind !== 'aborted' && finish.kind !== 'error'
+          ? { response: metadata } : undefined
         yield { type: 'finish', reason: finish, ...(replayState && { replayState }) }
       }
       return
@@ -1022,14 +1110,8 @@ class AntigravityAdapter extends LlmAdapter {
       }
       throw failure
     } finally {
-      if (options.signal && abortHandler) options.signal.removeEventListener('abort', abortHandler)
-      if (bridge) await bridge.close()
-      if (client && sessionId && closeSupported) {
-        try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
-      }
-      if (client) {
-        try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
-      }
+      detachAbort?.()
+      if (call) await this.conversations.end(call, cursor)
       if (imageCwd) await rm(imageCwd, { recursive: true, force: true })
     }
   }
@@ -1047,7 +1129,6 @@ export function apply(ctx, config) {
     // The dedicated tab edits the plugin's own settings. Registering a
     // configurable provider would also create a generic Models editor.
     const settingsNamespace = ctx.fiber.entry?.options.id
-    registerTelemetry(ctx)
     registerAntigravityRemote(ctx, {
       ...logins,
       settingsNamespace,
@@ -1059,10 +1140,12 @@ export function apply(ctx, config) {
     return () => {
       logins.dispose()
       disposeAdapter()
+      return adapter.conversations.dispose()
     }
   } catch (error) {
     logins.dispose()
     disposeAdapter()
+    void adapter.conversations.dispose()
     throw error
   }
 }

@@ -16,7 +16,6 @@ function contextFor({ failRemoteRegistration = false, subprocess = {}, onAdapter
     sessions,
     // The Remote contract is tested separately with a real Cordis scope.
     plugin() { if (failRemoteRegistration) throw new Error('registration rejected') },
-    inject() {}, // Optional session projections are tested in telemetry.test.js.
     fiber: { entry: { options: { id: 'muou000/dsh-antigravity' } } },
     llm: {
       registerAdapter(providers, adapter) {
@@ -638,6 +637,250 @@ async function turn(adapter, options = {}) {
   for await (const chunk of adapter.stream({ model: 'gemini-4-neon', messages: [question], ...options })) chunks.push(chunk)
   return chunks
 }
+
+const reuseModel = 'gemini-4-neon'
+const reuseUser = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+const firstUser = reuseUser('u1', 'Remember the word heliotrope.')
+const followup = reuseUser('u2', 'Repeat the word.')
+const reuseOptions = { provider: 'antigravity', model: reuseModel, sessionId: 'test-chat', system: 'Answer briefly.' }
+
+function settledAssistant(chunks, id = 'a1') {
+  const source = { kind: 'model', provider: 'antigravity', model: reuseModel }
+  const finish = chunks.at(-1)
+  assert.equal(finish.type, 'finish')
+  if (finish.replayState) source.replayState = structuredClone(finish.replayState)
+  return { id, role: 'assistant', source, content: chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block) }
+}
+
+test('reuse sends only new user messages and re-arms the same MCP bridge until actual tool handoff', { timeout: 10000 }, async t => {
+  const endpoints = []
+  const prompts = []
+  const peers = []
+  let pendingCall
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if (mcpServers.length) {
+        endpoints.push(mcpServers[0])
+        await discoverTools(mcpServers[0])
+      }
+    },
+    async onPrompt({ prompt, sessionId }, peer) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      peers.push(peer)
+      if (prompts.length === 1) {
+        for (const [sessionUpdate, text] of [['agent_thought_chunk', 'prior reasoning'], ['agent_message_chunk', 'Noted.']]) {
+          peer.notify('session/update', { sessionId, update: { sessionUpdate, content: { type: 'text', text } } })
+        }
+        return { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 4, totalTokens: 19 } }
+      }
+      if (prompts.length === 2) {
+        pendingCall = mcpPost(endpoints.at(-1), 'tools/call', { name: marker.name, arguments: { position: 2 } }).catch(() => {})
+        await pendingCall
+        return { stopReason: 'cancelled' }
+      }
+    },
+  })
+  const options = { ...reuseOptions, tools: [marker] }
+  const first = await turn(adapter, { ...options, messages: [firstUser] })
+  const firstAssistant = settledAssistant(first)
+  const history = [firstUser, firstAssistant, followup, reuseUser('u3', 'Check with the tool.')]
+  const idle = await mcpPost(endpoints[0], 'tools/call', { name: marker.name, arguments: { position: 9 } })
+  assert.ok((await idle.json()).error, 'the live bridge refuses tool calls between turns')
+  const next = await turn(adapter, { ...options, tools: structuredClone(options.tools), messages: structuredClone(history) })
+  await pendingCall
+  assert.equal(endpoints.length, 1)
+  assert.equal(peers[0], peers[1])
+  assert.match(prompts[0], /Answer briefly\./)
+  assert.match(prompts[1], /Repeat the word\./)
+  assert.match(prompts[1], /Check with the tool\./)
+  assert.doesNotMatch(prompts[1], /Answer briefly\.|heliotrope|prior reasoning|Noted\./)
+  assert.deepEqual(next.filter(chunk => chunk.type === 'usage'), [], 'do not repeat the prior turn’s usage')
+  assert.equal(next.at(-1).reason.kind, 'tool-calls')
+  const toolAssistant = settledAssistant(next, 'a2')
+  const call = toolAssistant.content.find(block => block.type === 'tool-call')
+  assert.equal(call.name, marker.name)
+  assert.deepEqual(JSON.parse(call.arguments), { position: 2 })
+  const result = { id: 'r1', role: 'tool', source: { kind: 'tool', callId: call.id }, toolCallId: call.id,
+    content: [{ type: 'text', text: 'Tool result: violet.' }] }
+  await turn(adapter, { ...options, messages: [...history, toolAssistant, result] })
+  assert.equal(endpoints.length, 2)
+  assert.match(prompts[2], /heliotrope/)
+  assert.match(prompts[2], /Tool result: violet\./)
+  await assert.rejects(mcpPost(endpoints[0], 'tools/list', {}))
+})
+
+for (const [variant, change] of [
+  ['edited user', options => { options.messages[0].content[0].text = 'Edited: remember the word violet.' }],
+  ['edited assistant', options => { options.messages[1].content[0].text = 'Edited answer.' }],
+  ['missing provenance', options => { delete options.messages[1].source.replayState }],
+  ['changed system', options => { options.system = 'Answer in verse.' }],
+  ['compacted history', options => { options.messages.splice(0, 2, reuseUser('summary', 'Summary of the earlier exchange.')) }],
+  ['new system message in suffix', options => { options.messages.splice(2, 0, {
+    id: 'new-system', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'The system instructions changed.' }],
+  }) }],
+  ['changed model', options => { options.model = 'claude-4-opus' }],
+  ['changed effort', options => { options.reasoningEffort = 'high' }],
+  ['changed tool declaration', options => { options.tools[0].description = 'Read the updated marker.' }],
+  ['other session', options => { options.sessionId = 'test-fork' }],
+  ['auxiliary purpose', options => { options.purpose = 'session-title' }],
+]) {
+  test(`reuse falls back to full context for ${variant}`, async t => {
+    const prompts = []
+    let opens = 0
+    const adapter = registerFixture(t, {
+      async onSessionNew({ mcpServers }) {
+        opens++
+        if (mcpServers.length) await discoverTools(mcpServers[0])
+      },
+      onPrompt({ prompt }) { prompts.push(prompt.map(block => block.text).join('\n')) },
+    })
+    const tools = variant === 'changed tool declaration' ? [marker] : []
+    const first = await turn(adapter, { ...reuseOptions, tools, messages: [firstUser] })
+    const options = { ...reuseOptions, tools: structuredClone(tools), messages: [structuredClone(firstUser), settledAssistant(first), followup] }
+    change(options)
+    const before = opens
+    await turn(adapter, options)
+    assert.equal(opens, before + 1)
+    for (const message of options.messages) assert.ok(prompts[1].includes(message.content[0].text))
+  })
+}
+
+for (const [variant, broadcast, reuse] of [
+  ['reordered identical selections', baseline => baseline.toReversed(), true],
+  ['changed mode', baseline => baseline.map(option => option.id === 'mode' ? { ...option, currentValue: 'plan' } : option), false],
+  ['missing mode', baseline => baseline.filter(option => option.id !== 'mode'), false],
+  ['unknown extra setting', baseline => [...baseline, { id: 'new-setting', currentValue: 'yes' }], false],
+  ['missing current value', baseline => baseline.map(option => option.id === 'mode' ? { id: 'mode' } : option), false],
+]) {
+  test(`reuse handles full config_option_update broadcasts with ${variant}`, async t => {
+    const baseline = [
+      { id: 'model', category: 'model', type: 'select', currentValue: reuseModel, options: [{ value: reuseModel }] },
+      { id: 'mode', category: 'mode', type: 'select', currentValue: 'agent', options: [{ value: 'agent' }, { value: 'plan' }] },
+      { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'medium', options: [{ value: 'medium' }] },
+    ]
+    const requests = []
+    const adapter = registerFixture(t, {
+      onSelect() { return { configOptions: baseline } },
+      onPrompt({ prompt, sessionId }, peer) {
+        requests.push({ text: prompt.map(block => block.text).join('\n'), peer })
+        peer.notify('session/update', { sessionId, update: {
+          sessionUpdate: 'config_option_update', configOptions: broadcast(baseline),
+        } })
+      },
+    })
+    const first = await turn(adapter, { ...reuseOptions, messages: [firstUser] })
+    await turn(adapter, { ...reuseOptions, messages: [firstUser, settledAssistant(first), followup] })
+    assert.equal(requests[0].peer === requests[1].peer, reuse)
+    assert.equal(requests[1].text.includes('heliotrope'), !reuse)
+    assert.match(requests[1].text, /Repeat the word\./)
+  })
+}
+
+test('reuse rebuilds aligned history after a catalog refresh', async t => {
+  const requests = []
+  const adapter = registerFixture(t, {
+    onPrompt({ prompt }, peer) { requests.push({ text: prompt.map(block => block.text).join('\n'), peer }) },
+  })
+  const first = await turn(adapter, { ...reuseOptions, messages: [firstUser] })
+  adapter.refreshCatalog()
+  await turn(adapter, { ...reuseOptions, messages: [firstUser, settledAssistant(first), followup] })
+  assert.notEqual(requests[0].peer, requests[1].peer)
+  assert.match(requests[1].text, /Answer briefly\./)
+  assert.match(requests[1].text, /heliotrope/)
+  assert.match(requests[1].text, /Repeat the word\./)
+})
+
+test('reuse invalidates an interrupted follow-up and rebuilds the next request from committed history', async t => {
+  const controller = new AbortController()
+  const prompts = []
+  let opens = 0
+  const adapter = registerFixture(t, {
+    onSessionNew() { opens++ },
+    onPrompt({ prompt }) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      if (prompts.length === 2) controller.abort()
+    },
+  })
+  const first = await turn(adapter, { ...reuseOptions, messages: [firstUser] })
+  const options = { ...reuseOptions, messages: [firstUser, settledAssistant(first), followup] }
+  const before = opens
+  const cancelled = await turn(adapter, { ...options, signal: controller.signal })
+  assert.equal(cancelled.at(-1).reason.kind, 'aborted')
+  assert.equal(opens, before)
+  await turn(adapter, options)
+  assert.equal(opens, before + 1)
+  assert.match(prompts[2], /heliotrope/)
+  assert.match(prompts[2], /Repeat the word\./)
+})
+
+test('reuse keeps simultaneous chats isolated and releases both idle MCP bridges on disposal', { timeout: 10000 }, async () => {
+  const endpoints = []
+  const peers = new Map()
+  const subprocess = acpSubprocess({
+    async onSessionNew({ mcpServers }) {
+      if (mcpServers.length) {
+        endpoints.push(mcpServers[0])
+        await discoverTools(mcpServers[0])
+      }
+    },
+    onPrompt({ prompt }, peer) {
+      const entry = prompt.find(block => block.text?.startsWith('chat '))
+      assert.ok(entry)
+      peers.set(entry.text, peer)
+    },
+  })
+  let adapter
+  const { ctx } = contextFor({ subprocess, onAdapter(value) { adapter = value } })
+  const cleanup = apply(ctx, {})
+  try {
+    await Promise.all(['alpha', 'beta'].map(async name => {
+      const options = { ...reuseOptions, sessionId: name, tools: [marker] }
+      const start = reuseUser(`${name}-1`, `chat ${name} start`)
+      const first = await turn(adapter, { ...options, messages: [start] })
+      const next = reuseUser(`${name}-2`, `chat ${name} follow-up`)
+      await turn(adapter, { ...options, messages: [start, settledAssistant(first), next] })
+    }))
+    assert.equal(endpoints.length, 2)
+    assert.equal(peers.size, 4)
+    assert.equal(peers.get('chat alpha start'), peers.get('chat alpha follow-up'))
+    assert.equal(peers.get('chat beta start'), peers.get('chat beta follow-up'))
+    assert.notEqual(peers.get('chat alpha start'), peers.get('chat beta start'))
+  } finally {
+    await cleanup()
+  }
+  for (const endpoint of endpoints) await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
+})
+
+test('reuse keeps the newer history when an overlapping request settles late', { timeout: 5000 }, async t => {
+  const olderStarted = Promise.withResolvers()
+  const releaseOlder = Promise.withResolvers()
+  const peers = []
+  const prompts = []
+  const adapter = registerFixture(t, {
+    async onPrompt({ prompt }, peer) {
+      peers.push(peer)
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      if (peers.length === 1) {
+        olderStarted.resolve()
+        await releaseOlder.promise
+      }
+    },
+  })
+  const older = turn(adapter, { ...reuseOptions, messages: [reuseUser('old', 'Old branch.')] })
+  let first
+  try {
+    await Promise.race([older, olderStarted.promise])
+    first = await turn(adapter, { ...reuseOptions, messages: [firstUser] })
+  } finally {
+    releaseOlder.resolve()
+    await older
+  }
+  await turn(adapter, { ...reuseOptions, messages: [firstUser, settledAssistant(first), followup] })
+  assert.notEqual(peers[0], peers[1])
+  assert.equal(peers[1], peers[2])
+  assert.doesNotMatch(prompts[2], /Old branch|heliotrope/)
+  assert.match(prompts[2], /Repeat the word/)
+})
 
 function assertNativeCalls(chunks, expected) {
   const starts = chunks.filter(chunk => chunk.type === 'block-start')

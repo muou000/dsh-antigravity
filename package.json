@@ -1,6 +1,6 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "1.2.4",
+  "version": "1.2.6",
   "description": "Antigravity ACP model provider for DeepSeek Harness",
   "type": "module",
   "exports": {
@@ -16,7 +16,7 @@
     "image-output.js",
     "image-request.js",
     "usage.js",
-    "telemetry.js",
+    "acp-reuse.js",
     "native-images.js",
     "tool-bridge.js",
     "model-catalog.js",

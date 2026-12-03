@@ -34,47 +34,6 @@ window.__ModuleLoader__.load({
         method('cancelLogin', [attemptId], completed),
       ],
     }
-    const telemetryLocale = 'antigravity.telemetry'
-    const telemetrySlot = 'conversation.composer.dock'
-    const telemetryDictionaries = {
-      en: { scope: 'Antigravity requests in this session', usage: 'Usage reported', requests: 'requests', cache: 'Cache hit',
-        cacheHelp: 'Cached input tokens as a share of all input tokens for Antigravity requests in this session. A percentage requires cache details for every settled request, including retries.',
-        details: 'with cache details', unknown: 'unknown', estimate: 'Estimated context', snapshot: 'ACP context at turn/step', capacityUnknown: 'limit unknown', tokens: 'tokens' },
-      zh: { scope: '本会话 Antigravity 请求', usage: '用量已上报', requests: '次请求', cache: '缓存命中率',
-        cacheHelp: '本会话 Antigravity 请求中，读取缓存的输入 token 占全部输入 token 的比例。每次已结算请求（含重试）都上报缓存明细时才显示百分比。',
-        details: '次有缓存明细', unknown: '未知', estimate: '预计上下文', snapshot: 'ACP 上下文采样轮/步', capacityUnknown: '上限未知', tokens: 'token' },
-    }
-    function formatHitRate(hits, prompt) {
-      if (hits === 0) return '0%'
-      if (hits === prompt) return '100%'
-      const percent = hits / prompt * 100
-      if (percent < 0.1) return '<0.1%'
-      if (percent > 99.9) return '>99.9%'
-      return `${Number(percent.toFixed(1))}%`
-    }
-    function Telemetry({ useProjection, t }) {
-      const stats = useProjection('antigravityTelemetry')
-      const pressure = useProjection('contextPressure')
-      if (!stats) return null
-      const usage = `${t('usage')} ${stats.reported}/${stats.attempts} ${t('requests')}`
-      const hasRate = stats.detailed === stats.attempts && stats.prompt > 0
-      const ratio = hasRate ? formatHitRate(stats.hits, stats.prompt) : t('unknown')
-      const coverage = stats.detailed === stats.attempts ? '' : ` (${stats.detailed}/${stats.attempts} ${t('details')})`
-      const cache = `${t('cache')} ${ratio}${coverage}`
-      // contextPressure's latest sample can predate a route switch. Only use
-      // it after an attributed settlement establishes the current route anchor.
-      const used = stats.pressureAnchor !== null && pressure?.pressureTokens === stats.pressureAnchor
-        ? pressure.projectedTokens ?? pressure.pressureTokens : null
-      const capacity = stats.capacity
-      const fallback = (used === null || capacity === null) && stats.snapshot
-      const showEstimate = used !== null || capacity !== null || !fallback
-      const context = `${t('estimate')} ${used?.toLocaleString() ?? t('unknown')} / ${capacity?.toLocaleString() ?? t('capacityUnknown')} ${t('tokens')}`
-      const sample = fallback && `${t('snapshot')} ${fallback.turn}/${fallback.step} · ${fallback.used.toLocaleString()} / ${fallback.size.toLocaleString()} ${t('tokens')}`
-      return h('div', { style: { display: 'flex', gap: '2px 10px', flexWrap: 'wrap', fontSize: 12,
-        color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } },
-        h('span', null, `${t('scope')} · ${usage}`), h('span', { title: t('cacheHelp'), 'aria-description': t('cacheHelp') }, cache),
-        showEstimate && h('span', null, context), sample && h('span', null, sample))
-    }
     const dictionaries = {
       en: {
         account: 'Google account', accountHelp: 'Sign in to authorize Antigravity on this host.',
@@ -668,10 +627,6 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'remote', 'remote.settings'],
       async apply(ctx) {
-        ctx.effect(() => ctx.locale.register(telemetryLocale, telemetryDictionaries), 'Antigravity telemetry translations')
-        ctx.slots.inject(telemetrySlot, () => ctx.slots.register({
-          name: telemetrySlot, id: 'antigravity-telemetry', locale: telemetryLocale, order: 30,
-        }, Telemetry))
         ctx.effect(() => ctx.locale.register(locale, dictionaries), 'Antigravity settings translations')
         // Both the mount and the child fiber are owned by this plugin. Requiring
         // the namespace on the parent would prevent the mount from ever running.

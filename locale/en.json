@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity model provider",
-    "description": "Adds Google Antigravity models through local agy ACP. Under Settings → Built-in plugins → Antigravity, sign in with Google, paste a code or callback URL, and choose which models to enable. The catalog and thought levels come from ACP, with agy models as a fallback. Ask to generate an image in chat or use “/image a red circle on white”. Usage coverage, cache hit rate and context occupancy appear near the composer."
+    "description": "Adds Google Antigravity models through local agy ACP. Under Settings → Built-in plugins → Antigravity, sign in with Google, paste a code or callback URL, and choose which models to enable. The catalog and thought levels come from ACP, with agy models as a fallback. Ask to generate an image in chat or use “/image a red circle on white”. DSH’s native statistics show token usage, cache hit rate, and context occupancy."
   }
 }

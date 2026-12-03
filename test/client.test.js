@@ -89,7 +89,7 @@ async function loadPlugin(react) {
 
 async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
   const { react, component } = hookFixture()
-  let entry, telemetryEntry, dictionary, dynamicInject
+  let entry, dictionary, dynamicInject
   const locales = new Map()
   const plugin = await loadPlugin(react)
   const events = []
@@ -122,34 +122,31 @@ async function mount(t, { api = {}, settings = {}, inspectMount } = {}) {
       }
     },
     locale: {
-      register(ns, dict) { locales.set(ns, dict); if (ns === 'antigravity.settings') dictionary = dict.en },
+      register(ns, dict) { locales.set(ns, dict); dictionary = dict.en },
       bind: ns => key => locales.get(ns).en[key],
     },
     slots: {
       inject: (_slot, register) => register(),
       register(options, fn) {
-        if (options.name === 'conversation.composer.dock') telemetryEntry = { options, fn }
-        else { events.push('register'); entry = { options, fn } }
+        assert.equal(options.name, 'settings.plugins.tab')
+        events.push('register')
+        entry = { options, fn }
       },
     },
   }
   await plugin.apply(context)
-  assert.equal(entry.options.name, 'settings.plugins.tab')
   assert.equal(entry.options.id, 'antigravity')
   const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
   return { events, inject: plugin.inject, dynamicInject, text: dictionary,
     sections: () => elements(parent.render(), e => typeof e.type === 'function').map(e => e.type.name),
-    telemetry(stats, pressure, lang = 'en') {
-      assert.equal(telemetryEntry.options.id, 'antigravity-telemetry')
-      const values = { antigravityTelemetry: stats, contextPressure: pressure }
-      return telemetryEntry.fn({ t: key => locales.get(telemetryEntry.options.locale)[lang][key], useProjection: key => values[key] })
-    }, section(name) {
-    const el = one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
-    const child = component(el.type, el.props)
-    t.after(() => child.close())
-    return child
-  } }
+    section(name) {
+      const el = one(parent.render(), n => typeof n.type === 'function' && n.type.name === name)
+      const child = component(el.type, el.props)
+      t.after(() => child.close())
+      return child
+    },
+  }
 }
 
 test('shows only login, model switches, refresh, and read-only catalog limits in the Antigravity tab', async t => {
@@ -226,47 +223,6 @@ test('writes only model switches in the Host-provided settings namespace', async
   assert.deepEqual(profile, { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: [] })
 })
 
-test('composer telemetry distinguishes partial billing, unknown capacity, and measured zero cache hits', async t => {
-  const { telemetry } = await mount(t)
-  assert.equal(telemetry(null, { projectedTokens: 9 }), null)
-  const stats = { reported: 1, attempts: 5, detailed: 1, hits: 0, prompt: 56976, capacity: null, pressureAnchor: 56976 }
-  const pressure = { projectedTokens: 57329, pressureTokens: 56976 }
-  const partial = telemetry(stats, pressure, 'zh')
-  assert.ok(hasText(partial, '本会话 Antigravity 请求 · 用量已上报 1/5 次请求'))
-  const cache = one(partial, node => node.children.includes('缓存命中率 未知 (1/5 次有缓存明细)'))
-  assert.match(cache.props.title, /本会话 Antigravity 请求中/)
-  assert.equal(cache.props.title, cache.props['aria-description'])
-  assert.ok(hasText(partial, `预计上下文 ${(57329).toLocaleString()} / 上限未知 token`))
-  const full = { ...stats, reported: 5, detailed: 5, capacity: 100000 }
-  for (const [hits, expected] of [[0, '0%'], [1, '<0.1%'], [10, '0.1%'], [9990, '99.9%'], [9999, '>99.9%'], [10000, '100%']]) {
-    assert.ok(hasText(telemetry({ ...full, hits, prompt: 10000 }, pressure), `Cache hit ${expected}`))
-  }
-  assert.ok(hasText(telemetry({ ...full, prompt: 10, hits: 3 }, pressure), 'Cache hit 30%'))
-  assert.ok(hasText(telemetry({ ...full, prompt: 0 }, pressure), 'Cache hit unknown'))
-  assert.ok(hasText(telemetry(full, pressure), `Estimated context ${(57329).toLocaleString()} / ${(100000).toLocaleString()} tokens`))
-})
-
-test('composer telemetry keeps each ACP pair and its origin together across route changes', async t => {
-  const { telemetry } = await mount(t)
-  const stats = { reported: 0, attempts: 1, detailed: 0, hits: 0, prompt: 0, capacity: 256, pressureAnchor: null }
-  const prior = { projectedTokens: 20, pressureTokens: 12, contextWindow: 900 }
-  assert.ok(hasText(telemetry(stats, prior), 'Estimated context unknown / 256 tokens'))
-  const snapshot = { used: 50, size: 100, turn: 2, step: 1 }
-  const sampleText = 'ACP context at turn/step 2/1 · 50 / 100 tokens'
-  const manualLimit = telemetry({ ...stats, snapshot }, prior)
-  assert.ok(hasText(manualLimit, 'Estimated context unknown / 256 tokens'))
-  assert.ok(hasText(manualLimit, sampleText))
-  const onlyEstimate = telemetry({ ...stats, capacity: null, pressureAnchor: 12, snapshot }, prior)
-  assert.ok(hasText(onlyEstimate, 'Estimated context 20 / limit unknown tokens'))
-  assert.ok(hasText(onlyEstimate, sampleText))
-  const empty = 'Estimated context unknown / limit unknown tokens'
-  const onlySnapshot = telemetry({ ...stats, capacity: null, snapshot }, undefined)
-  assert.ok(hasText(onlySnapshot, sampleText))
-  assert.ok(!hasText(onlySnapshot, empty))
-  assert.ok(hasText(telemetry({ ...stats, capacity: null }, undefined), empty))
-  assert.ok(!hasText(telemetry({ ...stats, pressureAnchor: 12, snapshot }, prior), sampleText))
-})
-
 test('awaits remote mount before binding or registering the tab', async t => {
   const { events } = await mount(t)
   assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the tab')
@@ -300,8 +256,8 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
   for (let attempt = 1; attempt <= 2; attempt++) {
     assert.equal(ctx.get('remote.antigravity'), undefined)
     const fiber = await ctx.plugin(plugin)
-    assert.deepEqual(registrations.slice((attempt - 1) * 2).map(item => [item.name, item.id]), [
-      ['conversation.composer.dock', 'antigravity-telemetry'], ['settings.plugins.tab', 'antigravity'],
+    assert.deepEqual(registrations.slice(attempt - 1).map(item => [item.name, item.id]), [
+      ['settings.plugins.tab', 'antigravity'],
     ])
     assert.equal(typeof ctx.get('remote.antigravity').models, 'function')
     await fiber.dispose()

@@ -63,7 +63,7 @@ export async function openToolBridge(tools, onCalls) {
   }
   const serverName = `dsh${randomBytes(4).toString('hex')}`
   const authorization = `Bearer ${randomBytes(32).toString('base64url')}`
-  let armed = false
+  let handoff
   let accepted = false
   let listed = false
   let closing
@@ -80,6 +80,7 @@ export async function openToolBridge(tools, onCalls) {
       return reply(res, 405)
     }
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return reply(res, 415)
+    const activeHandoff = handoff
     const message = await readMessage(req, res)
     if (res.writableEnded || res.destroyed) return
     if (!isObject(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
@@ -102,7 +103,7 @@ export async function openToolBridge(tools, onCalls) {
         listed = true
         return result({ tools: declarations })
       case 'tools/call': {
-        if (!armed || accepted || closing) return rpcError(res, id, -32000, 'Tool handoff unavailable')
+        if (!activeHandoff || activeHandoff !== handoff || accepted || closing) return rpcError(res, id, -32000, 'Tool handoff unavailable')
         if (!isObject(params) || typeof params.name !== 'string') return rpcError(res, id, -32602, 'Unknown tool')
         const args = params.arguments === undefined ? {} : params.arguments
         if (!isObject(args)) return rpcError(res, id, -32602, 'Expected an arguments object')
@@ -119,9 +120,9 @@ export async function openToolBridge(tools, onCalls) {
           if (!names.has(params.name)) return rpcError(res, id, -32602, 'Unknown tool')
           calls = [{ name: params.name, arguments: args }]
         }
-        const handoff = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
+        const batch = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
         accepted = true
-        await onCalls(handoff)
+        await activeHandoff(batch)
         // DSH runs the native calls and supplies their results on the next model step.
         // Leave this request pending until the provider closes the transport.
         return
@@ -152,7 +153,8 @@ export async function openToolBridge(tools, onCalls) {
     server: { type: 'http', name: serverName, url: url.href, headers: [{ name: 'Authorization', value: authorization }] },
     batchName,
     get listed() { return listed },
-    arm() { armed = true },
+    arm(callback = onCalls) { handoff = callback },
+    disarm() { handoff = undefined },
     close() {
       if (!closing) {
         closing = new Promise(resolve => listener.close(resolve))
