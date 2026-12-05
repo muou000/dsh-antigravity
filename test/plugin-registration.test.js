@@ -136,9 +136,16 @@ const catalogProcess = fixture => fixture.processes.find(proc => !proc.options.a
 
 function host({ subprocess, attachments, failRemoteRegistration = false }) {
   const registrations = new Map()
+  const listeners = new Map()
   const events = []
   const ctx = {
     subprocess, attachments,
+    on(name, listener) {
+      const callbacks = listeners.get(name) ?? []
+      callbacks.push(listener)
+      listeners.set(name, callbacks)
+      return () => listeners.set(name, callbacks.filter(callback => callback !== listener))
+    },
     fiber: { entry: { options: { id: 'llm-antigravity' } } },
     plugin(service) {
       events.push('remote')
@@ -163,7 +170,7 @@ function host({ subprocess, attachments, failRemoteRegistration = false }) {
       },
     },
   }
-  return { ctx, events, registrations }
+  return { ctx, events, registrations, emit(name) { for (const listener of listeners.get(name) ?? []) listener() } }
 }
 
 function mounted(t, options = {}) {
@@ -222,8 +229,28 @@ test('apply unregisters the subagent if Remote installation fails', () => {
   assert.deepEqual(agy.launches, [])
 })
 
-test('disabled subagent setting rejects delegation before opening an ACP session', async t => {
-  const f = mounted(t, { config: { subagentEnabled: { get: () => false } } })
+test('disabled subagent setting removes the provider until the setting is enabled', async t => {
+  let enabled = false
+  const agy = fakeAgy()
+  const registration = host({ subprocess: agy.subprocess })
+  const unload = apply(registration.ctx, { subagentEnabled: { get: () => enabled } })
+  t.after(async () => {
+    await unload()
+    assert.deepEqual(agy.failures, [])
+  })
+  assert.equal(registration.registrations.has('antigravity'), false)
+  enabled = true
+  registration.emit('loader/volatile-update')
+  assert.equal(registration.registrations.has('antigravity'), true)
+  enabled = false
+  registration.emit('loader/volatile-update')
+  assert.equal(registration.registrations.has('antigravity'), false)
+})
+
+test('live disabled subagent setting rejects delegation before opening an ACP session', async t => {
+  let enabled = true
+  const f = mounted(t, { config: { subagentEnabled: { get: () => enabled } } })
+  enabled = false
   await assert.rejects(f.start('This task must stay disabled.'), { code: 'DISABLED' })
   assert.equal(f.agy.runs.length, 0)
 })

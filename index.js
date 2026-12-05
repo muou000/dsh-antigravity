@@ -23,6 +23,12 @@ export const Config = z.object({
   },
 })
 
+function subagentEnabled(config) {
+  const setting = config.subagentEnabled
+  const value = typeof setting?.get === 'function' ? setting.get() : setting
+  return value !== false
+}
+
 export function apply(ctx, config) {
   const lifetime = new AbortController()
   const status = createAgyStatus(ctx.subprocess, process.cwd())
@@ -37,6 +43,17 @@ export function apply(ctx, config) {
     refresh()
   })
   let unregisterModel, unregisterSubagent
+  const syncSubagentRegistration = () => {
+    if (subagentEnabled(config)) {
+      if (!unregisterSubagent) unregisterSubagent = ctx.subagents.registerProvider(agent)
+      return
+    }
+    if (unregisterSubagent) {
+      const dispose = unregisterSubagent
+      unregisterSubagent = undefined
+      dispose()
+    }
+  }
   const dispose = () => {
     lifetime.abort()
     status.dispose()
@@ -47,7 +64,8 @@ export function apply(ctx, config) {
   }
   try {
     unregisterModel = ctx.llm.registerAdapter(['antigravity'], adapter)
-    unregisterSubagent = ctx.subagents.registerProvider(agent)
+    ctx.on?.('loader/volatile-update', syncSubagentRegistration)
+    syncSubagentRegistration()
     registerAntigravityRemote(ctx, {
       ...logins,
       settingsNamespace: ctx.fiber.entry?.options.id,
