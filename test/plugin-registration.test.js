@@ -201,7 +201,7 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   await discovery.done
   assert.equal(name, 'llm-antigravity')
   assert.deepEqual(inject, ['llm', 'subagents', 'subprocess', 'attachments', 'sessions'])
-  assert.deepEqual(Object.keys(Config.dict), ['disabledModels'])
+  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels'])
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
   assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })
@@ -220,6 +220,12 @@ test('apply unregisters the subagent if Remote installation fails', () => {
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote', 'unregister:antigravity', 'unregister:llm'])
   assert.equal(f.registrations.size, 0)
   assert.deepEqual(agy.launches, [])
+})
+
+test('disabled subagent setting rejects delegation before opening an ACP session', async t => {
+  const f = mounted(t, { config: { subagentEnabled: { get: () => false } } })
+  await assert.rejects(f.start('This task must stay disabled.'), { code: 'DISABLED' })
+  assert.equal(f.agy.runs.length, 0)
 })
 
 test('each delegation opens a fresh session and sends its full task once without parent context', async t => {

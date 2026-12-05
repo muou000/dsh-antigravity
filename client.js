@@ -68,6 +68,8 @@ window.__ModuleLoader__.load({
         expired: 'This sign-in has expired. Start again to get a new authorization link.',
         models: 'Antigravity models', loading: 'Loading models…', settingsLoading: 'Reading model settings…', refresh: 'Refresh models',
         changes: 'Enabled models appear in the conversation model picker. Switches save automatically. The subagent uses its ACP session default if enabled, or the first enabled model in the list.',
+        subagent: 'Antigravity subagent', subagentHelp: 'Allow DSH to delegate separate tasks to Antigravity through antigravity_agent.',
+        subagentDisabled: 'The Antigravity subagent is disabled.',
         quota: 'Account quota', quotaRefresh: 'Refresh quota', quotaLoading: 'Checking account quota…',
         quotaAuth: 'Sign in with Google to see account quota.', quotaUnsupported: 'This agy installation does not report account quota.',
         quotaUnavailable: 'Account quota is temporarily unavailable.', quotaEmpty: 'Antigravity did not return any quota windows.',
@@ -105,6 +107,8 @@ window.__ModuleLoader__.load({
         expired: '本次登录已过期。请重新登录，获取新的授权链接。',
         models: 'Antigravity 模型', loading: '正在加载模型…', settingsLoading: '正在读取模型设置…', refresh: '刷新模型',
         changes: '已启用的模型会出现在对话模型选择器中。开关自动保存。子代理优先使用其 ACP 会话的默认模型，若该模型已关闭，则使用列表中第一个已启用的模型。',
+        subagent: 'Antigravity 子代理', subagentHelp: '允许 DSH 通过 antigravity_agent 将独立任务委派给 Antigravity。',
+        subagentDisabled: 'Antigravity 子代理已关闭。',
         quota: '账户额度', quotaRefresh: '刷新额度', quotaLoading: '正在查询账户额度…',
         quotaAuth: '使用 Google 登录后可查看账户额度。', quotaUnsupported: '当前安装的 agy 不提供账户额度。',
         quotaUnavailable: '账户额度暂时无法获取。', quotaEmpty: 'Antigravity 未返回任何额度周期。',
@@ -357,6 +361,21 @@ window.__ModuleLoader__.load({
       function disabledIds(view) {
         return view?.value?.disabledModels ?? []
       }
+      function subagentEnabled(view) {
+        return view?.value?.subagentEnabled !== false
+      }
+      async function setSubagentEnabled(snapshot, enabled) {
+        const ns = snapshot.view.ns
+        for (let attempt = 0; ; attempt++) {
+          if (!snapshot.writable) throw new Error('settings/read-only')
+          if (subagentEnabled(snapshot.view) === enabled) return snapshot
+          const op = { op: 'set', path: ['subagentEnabled'], value: enabled }
+          const result = await settings.mutate(ns, [op], snapshot.view.revision)
+          if (result.ok) return { writable: true, view: result.value }
+          if (result.error.code !== 'settings/conflict' || attempt > 0) throw new Error(result.error.code)
+          snapshot = await readSettings(ns)
+        }
+      }
       async function setEnabled(snapshot, id, enabled) {
         const ns = snapshot.view.ns
         for (let attempt = 0; ; attempt++) {
@@ -373,7 +392,7 @@ window.__ModuleLoader__.load({
         }
       }
       return {
-        readSettings, disabledIds, setEnabled,
+        readSettings, disabledIds, subagentEnabled, setEnabled, setSubagentEnabled,
         models: async (refresh = false) => unwrap(await api.models(refresh)),
         status: async (refresh = false) => unwrap(await api.status(refresh)),
         watchSettings: refresh => ctx.remote.$on('settings/document-updated', refresh),
@@ -382,6 +401,71 @@ window.__ModuleLoader__.load({
         cancel: async id => unwrap(await api.cancelLogin(id)),
       }
     }
+
+    function Subagent({ ops, t }) {
+      const heading = useId()
+      const [snapshot, setSnapshot] = useState(null)
+      const [settingsLoading, setSettingsLoading] = useState(true)
+      const [settingsError, setSettingsError] = useState(false)
+      const [saveError, setSaveError] = useState(false)
+      const [saving, setSaving] = useState(false)
+      const saveLock = useRef(false)
+      useEffect(() => {
+        let live = true
+        async function refreshSettings() {
+          try {
+            const current = await ops.readSettings()
+            if (live) {
+              setSnapshot(previous => !previous || current.view.revision >= previous.view.revision ? current : previous)
+              setSettingsError(false)
+            }
+          } catch {
+            if (live) setSettingsError(true)
+          } finally {
+            if (live) setSettingsLoading(false)
+          }
+        }
+        setSettingsLoading(true)
+        const stop = ops.watchSettings(refreshSettings)
+        void refreshSettings()
+        return () => { live = false; stop() }
+      }, [ops])
+      async function persist(enabled) {
+        const known = Boolean(snapshot && !settingsError && !settingsLoading)
+        if (saveLock.current || !known || !snapshot.writable) return
+        saveLock.current = true
+        setSaving(true)
+        setSaveError(false)
+        try {
+          const next = await ops.setSubagentEnabled(snapshot, enabled)
+          setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
+        } catch {
+          setSaveError(true)
+        } finally {
+          saveLock.current = false
+          setSaving(false)
+        }
+      }
+      const known = Boolean(snapshot && !settingsError && !settingsLoading)
+      const enabled = snapshot ? ops.subagentEnabled(snapshot.view) : true
+      const canToggle = known && snapshot.writable
+      return h('section', { className: 'agy-card agy-account', 'aria-labelledby': heading },
+        h('div', { className: 'agy-toolbar' },
+          h('div', { className: 'agy-account-copy' },
+            h('h4', { className: 'agy-item-heading', id: heading }, t('subagent')),
+            h('p', { className: 'agy-note', role: 'status' }, t('subagentHelp')),
+            !enabled && h('p', { className: 'agy-note' }, t('subagentDisabled')),
+            settingsLoading && message(t('settingsLoading')),
+            settingsError && message(t('settingsFailed'), true),
+            saveError && message(t('saveFailed'), true)),
+          snapshot ? h('div', { className: 'agy-switch' },
+            h('input', {
+              type: 'checkbox', role: 'switch', className: 'agy-switch-input', 'aria-label': t('subagent'),
+              checked: enabled, disabled: !snapshot.writable, 'aria-disabled': (saving || !canToggle) || undefined,
+              onClick: event => { if (!canToggle || saveLock.current) event.preventDefault() },
+              onChange: event => { void persist(event.target.checked) },
+            }), h('div', { className: 'agy-switch-track', 'aria-hidden': true })) : null))
+      }
 
     // The browser owns the attempt ID before either begin or cancel reaches the Host.
     function Login({ ops, t, onSuccess, authorized }) {
@@ -764,6 +848,7 @@ window.__ModuleLoader__.load({
         h('style', null, settingsStyles),
         h('h3', { className: 'agy-title' }, t('pageTitle')),
         h('p', { className: 'agy-tip agy-note' }, t('agentTipBefore'), h('code', null, 'antigravity_agent'), t('agentTipAfter')),
+        h(Subagent, { ops, t }),
         h(Login, { ops, t, authorized, onSuccess: () => setRefreshKey(n => n + 1) }),
         h(Quota, { ops, t, refreshKey, catalogRevision, setAuthorized }),
         h(Models, { ops, t, refreshKey, setCatalogRevision }))

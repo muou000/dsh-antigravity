@@ -1,6 +1,6 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Google Antigravity ACP models and subagent for DeepSeek Harness",
   "type": "module",
   "exports": {

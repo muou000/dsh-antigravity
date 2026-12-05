@@ -166,7 +166,7 @@ test('shows login, quota and model switches without per-model capacity in the An
       mutate: async () => assert.fail('rendering models should not write settings'),
     },
   })
-  assert.deepEqual(sections(), ['Login', 'Quota', 'Models'])
+  assert.deepEqual(sections(), ['Subagent', 'Login', 'Quota', 'Models'])
   button(section('Login').render(), text.login)
   const tree = await section('Models').settle()
   const row = id => one(tree, e => e.type === 'li' && e.props.key === id)
@@ -232,6 +232,35 @@ test('writes only model switches in the Host-provided settings namespace', async
     { op: 'set', path: ['disabledModels'], value: [] },
   ] }])
   assert.deepEqual(profile, { cwd: 'legacy-workspace', contextWindows: { a: 123 }, disabledModels: [] })
+})
+
+test('persists the Antigravity subagent switch in the Host-provided settings namespace', async t => {
+  const profile = { subagentEnabled: true, disabledModels: ['b'] }
+  const saved = { ns: settingsNs, revision: 3, value: profile }
+  const writes = []
+  const { section, text } = await mount(t, {
+    settings: {
+      describe: async () => ok({ writable: true, namespaces: [saved] }),
+      async mutate(ns, operations, revision) {
+        writes.push({ ns, operations: JSON.parse(JSON.stringify(operations)), revision })
+        for (const op of operations) profile[op.path.at(-1)] = op.value
+        return ok({ ...saved, revision: ++saved.revision })
+      },
+    },
+  })
+  const subagent = section('Subagent')
+  let tree = await subagent.settle()
+  let toggle = one(tree, e => e.props.role === 'switch')
+  assert.equal(toggle.props.checked, true)
+  assert.equal(toggle.props['aria-label'], text.subagent)
+  toggle.props.onChange({ target: { checked: false } })
+  tree = await subagent.settle()
+  toggle = one(tree, e => e.props.role === 'switch')
+  assert.equal(toggle.props.checked, false)
+  assert.deepEqual(writes, [{ ns: settingsNs, revision: 3, operations: [
+    { op: 'set', path: ['subagentEnabled'], value: false },
+  ] }])
+  assert.equal(profile.subagentEnabled, false)
 })
 
 test('awaits remote mount before binding or registering the tab', async t => {

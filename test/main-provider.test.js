@@ -247,7 +247,7 @@ test('built-in capacity is available before generation and unknown models learn 
   const alias = 'gemini-4-neon-high'
   const unknownModel = 'claude-4-opus'
   const config = Config({ contextWindows: { [model]: 16000, [unknownModel]: 64000 } })
-  assert.deepEqual(Object.keys(Config.dict), ['disabledModels'])
+  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels'])
   const subprocess = acpSubprocess({ onPrompt({ sessionId }, peer) {
     peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1200, size: 32768 } })
   } })

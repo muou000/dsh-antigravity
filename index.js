@@ -10,10 +10,17 @@ export const name = 'llm-antigravity'
 export const inject = ['llm', 'subagents', 'subprocess', 'attachments', 'sessions']
 
 export const Config = z.object({
+  subagentEnabled: z.boolean().default(true).volatile(),
   disabledModels: z.array(z.string()).default([]).volatile(),
 }).i18n({
-  en: { disabledModels: 'Model IDs disabled for Antigravity in chats and subagent tasks.' },
-  zh: { disabledModels: '在 Antigravity 对话和子代理任务中停用的模型 ID。' },
+  en: {
+    subagentEnabled: 'Allow Antigravity subagent delegations.',
+    disabledModels: 'Model IDs disabled for Antigravity in chats and subagent tasks.',
+  },
+  zh: {
+    subagentEnabled: '允许使用 Antigravity 子代理委派任务。',
+    disabledModels: '在 Antigravity 对话和子代理任务中停用的模型 ID。',
+  },
 })
 
 export function apply(ctx, config) {

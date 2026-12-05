@@ -189,6 +189,12 @@ function imagePrompt(blocks) {
   return imageRequest({ messages: [{ role: 'user', content: blocks }] })
 }
 
+function subagentEnabled(config) {
+  const setting = config.subagentEnabled
+  const value = typeof setting?.get === 'function' ? setting.get() : setting
+  return value !== false
+}
+
 export function createAntigravityAgent(subprocess, attachments, config, lifetime) {
   const active = new Set()
   return {
@@ -203,6 +209,9 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
       const controller = new AbortController()
       const signal = AbortSignal.any([request.signal, lifetime, controller.signal])
       signal.throwIfAborted()
+      if (!subagentEnabled(config)) {
+        throw publicError('DISABLED', 'Antigravity subagent is disabled in Settings → Built-in plugins → Antigravity.')
+      }
       const finished = Promise.withResolvers()
       active.add(finished.promise)
       let client, initialized, sessionId, scratch, nativeImages, closing
