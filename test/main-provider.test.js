@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough, Readable } from 'node:stream'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
@@ -691,6 +692,69 @@ async function discoverTools(server) {
   const listed = await mcpPost(server, 'tools/list', {})
   return (await listed.json()).result.tools
 }
+
+test('DSH Router routes a tool-enabled request to an advertised Antigravity model', {
+  skip: !process.env.DSH_ROUTER_TEST_DIR, timeout: 10000,
+}, async t => {
+  const routerRequire = createRequire(resolve(process.env.DSH_ROUTER_TEST_DIR, 'package.json'))
+  const { createAdapter } = routerRequire('./router/adapter.cjs')
+  const { compilePlan } = routerRequire('./router/plan.cjs')
+  const llmPackage = await import('@deepseek-ai/dsh-llm')
+  const scope = new Context()
+  t.after(() => scope.fiber.dispose())
+  const runtime = new LlmRuntime(scope)
+  let endpoint, requested = false
+  const subprocess = acpSubprocess({
+    async onSessionNew({ mcpServers }) {
+      if (!mcpServers.length) return
+      endpoint = mcpServers[0]
+      assert.ok((await discoverTools(endpoint)).some(tool => tool.name === marker.name))
+    },
+    async onPrompt({ prompt }) {
+      if (requested) {
+        assert.match(prompt.map(block => block.text).join('\n'), /Fixture tool result/)
+        return
+      }
+      requested = true
+      await mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 7 } }).catch(() => {})
+      return { stopReason: 'cancelled' }
+    },
+  })
+  const { ctx } = contextFor({ subprocess })
+  ctx.llm = runtime
+  ctx.provide = scope.provide.bind(scope)
+  t.after(apply(ctx, {}))
+  const [candidate] = await runtime.listModels('antigravity')
+  const plan = compilePlan({ mode: 'smart_saving', candidates: [{ id: 'agy', provider: candidate.provider, model: candidate.id }],
+    regular: ['agy'], primary: ['agy'] })
+  const records = []
+  const router = createAdapter({ llm: runtime, on() {}, get: scope.get.bind(scope) }, {
+    getPlan: () => plan, record: (_sessionId, receipt) => records.push(receipt),
+  }, llmPackage)
+  t.after(runtime.registerAdapter(['dsh-router'], router))
+  const selection = { provider: 'dsh-router', model: 'auto' }
+  async function send(messages) {
+    const call = await runtime.prepareCall(selection)
+    return Array.fromAsync(call.stream({ ...call.config,
+      sessionId: 'auto-test', messages, tools: [marker], signal: AbortSignal.timeout(5000),
+    }))
+  }
+  const first = await send([question])
+  assert.deepEqual(records[0].exclusions, [], 'Router accepts provider-advertised tool support')
+  assert.equal(records[0].actualRoute.provider, 'antigravity')
+  assert.equal(first.at(-1).reason.kind, 'tool-calls')
+  const tool = first.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block
+  assert.equal(tool.name, marker.name)
+  assert.deepEqual(JSON.parse(tool.arguments), { position: 7 })
+  const answer = await send([question,
+    { id: 'assistant', role: 'assistant', source: { kind: 'model', ...selection }, content: [tool] },
+    { id: 'result', role: 'tool', source: { kind: 'tool', callId: tool.id }, toolCallId: tool.id,
+      content: [{ type: 'text', text: 'Fixture tool result' }] },
+  ])
+  assert.equal(records[1].actualRoute.provider, 'antigravity')
+  assert.equal(answer.at(-1).reason.kind, 'stop')
+  assert.ok(answer.some(chunk => chunk.type === 'text-delta' && chunk.text === 'OK'))
+})
 
 async function turn(adapter, options = {}) {
   const chunks = []

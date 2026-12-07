@@ -42,7 +42,7 @@ export function apply(ctx, config) {
     status.invalidate()
     refresh()
   })
-  let unregisterModel, unregisterSubagent
+  let unregisterModel, unregisterSubagent, unregisterRoutingCapabilities
   const syncSubagentRegistration = () => {
     if (subagentEnabled(config)) {
       if (!unregisterSubagent) unregisterSubagent = ctx.subagents.registerProvider(agent)
@@ -59,11 +59,15 @@ export function apply(ctx, config) {
     status.dispose()
     logins.dispose()
     unregisterSubagent?.()
+    unregisterRoutingCapabilities?.()
     unregisterModel?.()
     return Promise.all([agent.drain(), adapter.dispose()])
   }
   try {
     unregisterModel = ctx.llm.registerAdapter(['antigravity'], adapter)
+    // rc.5 does not carry tool support in its detached model metadata. Router
+    // can read this Host-only declaration after preparing an exact route.
+    unregisterRoutingCapabilities = ctx.provide?.('antigravityRoutingCapabilities', Object.freeze({ tools: true }))
     ctx.on?.('loader/volatile-update', syncSubagentRegistration)
     syncSubagentRegistration()
     registerAntigravityRemote(ctx, {
