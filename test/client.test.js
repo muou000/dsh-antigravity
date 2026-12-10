@@ -129,9 +129,12 @@ async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en'
       bind: ns => key => locales.get(ns)[language][key],
     },
     slots: {
-      inject: (_slot, register) => register(),
+      inject(slot, register) {
+        assert.equal(slot, 'settings.section')
+        register()
+      },
       register(options, fn) {
-        assert.equal(options.name, 'settings.plugins.tab')
+        assert.equal(options.name, 'settings.section')
         events.push('register')
         entry = { options, fn }
       },
@@ -139,6 +142,7 @@ async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en'
   }
   await plugin.apply(context)
   assert.equal(entry.options.id, 'antigravity')
+  assert.equal(entry.options.label(), 'Antigravity')
   const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
   return { events, inject: plugin.inject, dynamicInject, text: dictionary, page: parent.render,
@@ -152,7 +156,7 @@ async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en'
   }
 }
 
-test('shows login, quota and model switches without per-model capacity in the Antigravity tab', async t => {
+test('shows login, quota and model switches without per-model capacity on the Antigravity settings page', async t => {
   const legacy = {
     executable: 'legacy-agy', cwd: 'legacy-workspace', model: 'legacy-model', authMethod: 'legacy-auth',
     requestTimeoutMs: 123456, shutdownGraceMs: 1234, contextWindows: { a: 123, c: 456, 'legacy-override-only': 789 },
@@ -263,9 +267,9 @@ test('persists the Antigravity subagent switch in the Host-provided settings nam
   assert.equal(profile.subagentEnabled, false)
 })
 
-test('awaits remote mount before binding or registering the tab', async t => {
+test('awaits remote mount before binding or registering the settings page', async t => {
   const { events } = await mount(t)
-  assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the tab')
+  assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the page')
   assert.ok(events.includes('bind') && events.includes('register'))
 })
 
@@ -297,7 +301,7 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
     assert.equal(ctx.get('remote.antigravity'), undefined)
     const fiber = await ctx.plugin(plugin)
     assert.deepEqual(registrations.slice(attempt - 1).map(item => [item.name, item.id]), [
-      ['settings.plugins.tab', 'antigravity'],
+      ['settings.section', 'antigravity'],
     ])
     assert.equal(typeof ctx.get('remote.antigravity').models, 'function')
     assert.equal(typeof ctx.get('remote.antigravity').status, 'function')
@@ -600,6 +604,60 @@ test('closing before begin settles immediately cancels the client-generated atte
   assert.deepEqual(calls, [['begin', id], ['cancel', id]], 'cancel before a URL or acknowledgement arrives')
   begin.resolve(handle(id))
   await pending
+})
+
+test('leaving the settings page clears an unfinished login and returning starts a fresh attempt', async t => {
+  for (const language of ['en', 'zh']) {
+    const begin = Promise.withResolvers()
+    const ids = [], cancelled = []
+    const { section, text } = await mount(t, { language, api: {
+      beginLogin(id) { ids.push(id); return ids.length === 1 ? begin.promise : Promise.resolve(handle(id)) },
+      async cancelLogin(id) { cancelled.push(id); return ok(true) },
+    } })
+    const login = section('Login')
+    assert.ok(!hasText(login.render(), text.loginStay))
+    const pending = button(login.render(), text.login).props.onClick()
+    assert.ok(hasText(login.render(), text.loginStay))
+    begin.resolve(handle(ids[0]))
+    await pending
+    const tree = await login.settle()
+    assert.ok(hasText(tree, text.loginStay))
+    const secret = { value: 'synthetic-code' }
+    one(tree, e => e.type === 'input').props.ref.current = secret
+    login.close()
+    assert.equal(secret.value, '')
+    assert.deepEqual(cancelled, [ids[0]])
+
+    const reopened = section('Login')
+    assert.equal(elements(reopened.render(), e => e.type === 'a' || e.type === 'input').length, 0)
+    await button(reopened.render(), text.login).props.onClick()
+    assert.notEqual(ids[0], ids[1])
+    one(await reopened.settle(), e => e.type === 'a' && e.props.href === authUrl)
+    assert.deepEqual(cancelled, [ids[0]])
+  }
+})
+
+test('leaving during login submission ignores its late result without refreshing the departed page', async t => {
+  const submitted = Promise.withResolvers()
+  const cancelled = []
+  const { page, section, text } = await mount(t, { api: {
+    beginLogin: async id => handle(id),
+    submitLogin: () => submitted.promise,
+    async cancelLogin(id) { cancelled.push(id); return ok(true) },
+  } })
+  const login = section('Login')
+  await button(login.render(), text.login).props.onClick()
+  const tree = await login.settle()
+  one(tree, e => e.type === 'input').props.ref.current = { value: 'synthetic-code' }
+  const pending = one(tree, e => e.type === 'form').props.onSubmit({ preventDefault() {} })
+  assert.ok(hasText(login.render(), text.loginStay))
+  login.close()
+  assert.equal(cancelled.length, 1)
+  submitted.resolve(ok(true))
+  await pending
+  const models = () => one(page(), e => typeof e.type === 'function' && e.type.name === 'Models')
+  assert.equal(models().props.refreshKey, 0)
+  button(section('Login').render(), text.login)
 })
 
 test('early Cancel allows a fresh attempt and ignores an old login reply', async t => {

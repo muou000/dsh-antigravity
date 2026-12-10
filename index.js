@@ -3,7 +3,8 @@ import { createAgyStatus } from './agy-status.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
 import { createAntigravityAgent } from './antigravity-agent.js'
-import { createMainAdapter } from './main-provider.js'
+import { createMainAdapter, measurePrompt } from './main-provider.js'
+import { registerNativeCompaction } from './native-compaction.js'
 
 // Keep the existing bundle row so users retain their saved model switches.
 export const name = 'llm-antigravity'
@@ -42,7 +43,7 @@ export function apply(ctx, config) {
     status.invalidate()
     refresh()
   })
-  let unregisterModel, unregisterSubagent, unregisterRoutingCapabilities
+  let unregisterModel, unregisterSubagent, unregisterCompaction, unregisterRoutingCapabilities
   const syncSubagentRegistration = () => {
     if (subagentEnabled(config)) {
       if (!unregisterSubagent) unregisterSubagent = ctx.subagents.registerProvider(agent)
@@ -58,6 +59,7 @@ export function apply(ctx, config) {
     lifetime.abort()
     status.dispose()
     logins.dispose()
+    unregisterCompaction?.()
     unregisterSubagent?.()
     unregisterRoutingCapabilities?.()
     unregisterModel?.()
@@ -68,6 +70,7 @@ export function apply(ctx, config) {
     // rc.5 does not carry tool support in its detached model metadata. Router
     // can read this Host-only declaration after preparing an exact route.
     unregisterRoutingCapabilities = ctx.provide?.('antigravityRoutingCapabilities', Object.freeze({ tools: true }))
+    if (ctx.on) unregisterCompaction = registerNativeCompaction(ctx, messages => measurePrompt(messages, ctx.attachments))
     ctx.on?.('loader/volatile-update', syncSubagentRegistration)
     syncSubagentRegistration()
     registerAntigravityRemote(ctx, {

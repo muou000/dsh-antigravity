@@ -3,16 +3,18 @@ import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { createInterface } from 'node:readline'
 import { agyProcessCwd } from './agy-cwd.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import manifest from './package.json' with { type: 'json' }
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
 import { imageRequest } from './image-request.js'
+import { checkPromptSize, promptBytes } from './prompt-budget.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
-import { ConversationPool, checkpoint, conversationRoute } from './acp-reuse.js'
+import { ConversationPool, checkpoint, continuationStart, conversationRoute } from './acp-reuse.js'
+import { profileCursorStore } from './acp-persistence.js'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import {
   findModelOption,
@@ -134,7 +136,7 @@ function resourceLinkForFile(ref, attachments) {
   }
 }
 
-async function promptContent(options, attachments, supportsImages, imageTarget, bridge) {
+function encodePrompt(options, attachments, supportsImages, bridge) {
   const content = []
   const addText = text => content.push(textBlock(text))
   if (typeof options.system === 'string' && options.system.length > 0) {
@@ -164,20 +166,7 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
           addText(`[Previously generated image: ${String(ref?.name ?? 'image')}]`)
           continue
         }
-        if (!supportsImages) throw new LlmError('The Antigravity ACP agent does not advertise image prompt support.', 'IMAGE_NOT_SUPPORTED')
-        if (!attachments || typeof attachments.readImageRequest !== 'function') {
-          throw new LlmError('The DSH attachment service cannot read image request bytes.', 'ATTACHMENT_UNAVAILABLE')
-        }
-        const target = imageTarget(ref)
-        const requestImage = await attachments.readImageRequest(ref, target, options.signal)
-        if (!(requestImage?.data instanceof Uint8Array) || typeof requestImage.mediaType !== 'string') {
-          throw new LlmError('The DSH attachment service returned an invalid image request.', 'ATTACHMENT_READ_FAILED')
-        }
-        content.push({
-          type: 'image',
-          mimeType: requestImage.mediaType,
-          data: Buffer.from(requestImage.data).toString('base64'),
-        })
+        content.push({ type: 'image', attachment: ref })
       } else if (block.type === 'file') {
         content.push(resourceLinkForFile(block.attachment, attachments))
       } else if (block.type === 'tool-call') {
@@ -193,10 +182,35 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
     addText(`</${role}>`)
   }
 
+  const instructions = []
   if (bridge) {
-    addText(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`)
+    instructions.push(textBlock(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`))
   }
-  addText('Respond to the latest user message. The surrounding role sections are conversation history.')
+  instructions.push(textBlock('Respond to the latest user message. The surrounding role sections are conversation history.'))
+  content.push(...instructions)
+  return content
+}
+
+export function measurePrompt(messages, attachments) {
+  return promptBytes(encodePrompt({ messages }, attachments, true))
+}
+
+async function promptContent(options, attachments, supportsImages, imageTarget, bridge) {
+  const content = encodePrompt(options, attachments, supportsImages, bridge)
+  checkPromptSize(content, options)
+  for (const [i, block] of content.entries()) {
+    if (block.type !== 'image') continue
+    if (!supportsImages) throw new LlmError('The Antigravity ACP agent does not advertise image prompt support.', 'IMAGE_NOT_SUPPORTED')
+    if (typeof attachments?.readImageRequest !== 'function') {
+      throw new LlmError('The DSH attachment service cannot read image request bytes.', 'ATTACHMENT_UNAVAILABLE')
+    }
+    const ref = block.attachment
+    const image = await attachments.readImageRequest(ref, imageTarget(ref), options.signal)
+    if (!(image?.data instanceof Uint8Array) || typeof image.mediaType !== 'string') {
+      throw new LlmError('The DSH attachment service returned an invalid image request.', 'ATTACHMENT_READ_FAILED')
+    }
+    content[i] = { type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') }
+  }
   return content
 }
 
@@ -609,7 +623,7 @@ function configSelection(options, overrides = {}) {
     selection.push([id, value])
   }
   selection.sort(([a], [b]) => a.localeCompare(b))
-  return JSON.stringify(selection)
+  return createHash('sha256').update(JSON.stringify(selection)).digest('hex')
 }
 
 function changesSession(resource, update, idle = false) {
@@ -631,34 +645,48 @@ function watchIdle(resource) {
   }
 }
 
-async function closeConversation({ client, sessionId, closeSupported, bridge }) {
+async function closeConversation(resource) {
+  const { client, sessionId, closeSupported, bridge } = resource
+  let clean = false
   if (bridge) {
     bridge.disarm()
     await bridge.close()
   }
   if (client) {
-    client.updateHandler = undefined
-    client.permissionHandler = undefined
+    // Observe any late transcript changes until the upstream session is closed.
+    watchIdle(resource)
     if (sessionId && closeSupported && !client.disconnected) {
-      try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
+      try {
+        await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS)
+        clean = true
+      } catch {}
     }
-    try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
+    try { await client.stop(SHUTDOWN_GRACE_MS) } catch { clean = false }
+    client.updateHandler = undefined
   }
+  return clean
 }
 
 const CATALOG_RETRY_DELAY_MS = 1000
 
 class AntigravityAdapter extends LlmAdapter {
-  constructor(subprocess, attachments, sessions, config) {
+  constructor(subprocess, attachments, sessions, config, cursorStore) {
     super()
     this.subprocess = subprocess
     this.attachments = attachments
     this.sessions = sessions
     this.config = config
-    this.conversations = new ConversationPool(closeConversation)
+    this.cursorStore = cursorStore
+    this.conversations = new ConversationPool(closeConversation, { publish: idle => {
+      const { resource, key, owner, cursor, route } = idle
+      if (resource.canResume && resource.selection) this.cursorStore?.publish(key, owner, {
+        cursor, route, selection: resource.selection, sessionId: resource.sessionId,
+      })
+    } })
   }
 
   refreshCatalog() {
+    this.cursorStore?.clear()
     this.conversations.clear()
     this.catalog = undefined
     this.catalogFor()
@@ -688,8 +716,9 @@ class AntigravityAdapter extends LlmAdapter {
     return state.models.map(({ id, name }) => ({ id, name }))
   }
 
-  dispose() {
-    return this.conversations.dispose()
+  async dispose() {
+    await this.conversations.dispose()
+    this.cursorStore?.close()
   }
 
   disabledModelIds() {
@@ -763,7 +792,7 @@ class AntigravityAdapter extends LlmAdapter {
     return info
   }
 
-  async openConversation(resource, options, cwd, model, catalogModel, description, onUpdate) {
+  async openConversation(resource, options, cwd, model, catalogModel, description, onUpdate, resumeId) {
     const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false']
       : ['--sandbox', ...(options.tools?.length ? ['--process-per-session'] : [])]
     const { client } = await spawnAcp(this.subprocess, cwd, resource.controller.signal, args)
@@ -797,10 +826,14 @@ class AntigravityAdapter extends LlmAdapter {
     if (!description && options.tools?.length) {
       resource.bridge = await openToolBridge(options.tools)
     }
+    const capabilities = initialized.agentCapabilities?.sessionCapabilities ?? initialized.agent_capabilities?.session_capabilities
+    resource.canResume = Boolean(capabilities?.resume)
+    resource.closeSupported = Boolean(capabilities?.close)
+    if (resumeId && !resource.canResume) throw new Error('Antigravity ACP does not advertise session/resume')
     let created
     try {
-      created = await client.request('session/new', {
-        cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
+      created = await client.request(resumeId ? 'session/resume' : 'session/new', {
+        ...(resumeId && { sessionId: resumeId }), cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
       })
     } catch (error) {
       if (/authentication required/i.test(String(error?.message ?? error))) {
@@ -811,12 +844,11 @@ class AntigravityAdapter extends LlmAdapter {
       }
       throw error
     }
-    const sessionId = created?.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) {
-      throw new LlmError('Antigravity ACP returned no session ID', 'INVALID_RESPONSE')
+    const sessionId = resumeId ?? created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || (resumeId && created?.sessionId && created.sessionId !== resumeId)) {
+      throw new LlmError('Antigravity ACP returned an invalid session ID', 'INVALID_RESPONSE')
     }
     resource.sessionId = sessionId
-    resource.closeSupported = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close || initialized?.agent_capabilities?.session_capabilities?.close)
 
     const selectedEffort = options.reasoningEffort
     let selectedModel = catalogModel?.id ?? model
@@ -910,9 +942,10 @@ class AntigravityAdapter extends LlmAdapter {
           }
           return
         }
-        // Native tool/compaction activity introduces state that DSH did not commit.
-        if ((inPrompt || call.start) && changesSession(resource, update, !inPrompt)) resource.dirty = true
-        updates.push({ kind: 'update', update })
+        // Only the active session/prompt can contribute output to this DSH response.
+        if (!inPrompt && !call.start) return
+        if (changesSession(resource, update, !inPrompt)) resource.dirty = true
+        if (inPrompt) updates.push({ kind: 'update', update })
       }
       const onAbort = () => {
         cancelled = true
@@ -930,7 +963,34 @@ class AntigravityAdapter extends LlmAdapter {
         resource.controller.signal.removeEventListener('abort', onAbort)
       }
       options.signal?.throwIfAborted()
-      if (!call.start) await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
+      // Wait for a TTL eviction that is still closing its worker, then consume
+      // the disk cursor before ever opening that ACP session for mutation.
+      const releasing = key && this.conversations.releasing.get(key)
+      if (releasing) await releasing
+      resource.controller.signal.throwIfAborted()
+      const claim = key && call.retain && this.cursorStore?.claim(key)
+      call.owner = claim?.owner
+      if (!call.start) {
+        const prior = claim?.prior
+        const start = prior?.route === call.route && typeof prior?.sessionId === 'string' && prior.sessionId.length > 0
+          ? continuationStart(prior.cursor, options) : 0
+        if (start) {
+          try {
+            await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate, prior.sessionId)
+            if (!prior.selection || resource.selection !== prior.selection) throw new Error('ACP session configuration changed')
+            if (resource.bridge && !resource.bridge.listed) throw new Error('MCP bridge not loaded on resume')
+            call.start = start
+            call.resumed = true
+          } catch {
+            // No model prompt has been submitted. Retire this worker and use
+            // the committed DSH history on a new one. Never retry a sent prompt.
+            await closeConversation(resource)
+            resource.controller.signal.throwIfAborted()
+            for (const name of Object.keys(resource)) if (name !== 'controller') delete resource[name]
+          }
+        }
+        if (!call.start) await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
+      }
       const { client, sessionId, bridge, supportsImages, selectedModel } = resource
       client.updateHandler = onUpdate
       resource.controller.signal.throwIfAborted()
@@ -944,7 +1004,7 @@ class AntigravityAdapter extends LlmAdapter {
         this.attachments,
         supportsImages,
         ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
-        call.start ? undefined : bridge,
+        call.start && !call.resumed ? undefined : bridge,
       )
       if (cancelled || options.signal?.aborted) {
         yield { type: 'finish', reason: finishFor('cancelled', true) }
@@ -1111,6 +1171,6 @@ class AntigravityAdapter extends LlmAdapter {
   }
 }
 
-export function createMainAdapter(ctx, config) {
-  return new AntigravityAdapter(ctx.subprocess, ctx.attachments, ctx.sessions, config)
+export function createMainAdapter(ctx, config, cursorStore = profileCursorStore(ctx.get?.('profileContext')?.dir)) {
+  return new AntigravityAdapter(ctx.subprocess, ctx.attachments, ctx.sessions, config, cursorStore)
 }

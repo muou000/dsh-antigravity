@@ -23,10 +23,10 @@ export function checkpoint(messages, answer) {
 }
 
 export function continuationStart(prior, options) {
-  if (!prior) return 0
+  if (!prior || !Number.isSafeInteger(prior.count) || prior.count < 1 || typeof prior.receipt !== 'string' || !prior.receipt) return 0
   const { messages } = options
   const assistant = messages[prior.count]
-  if (assistant?.role !== 'assistant' || assistant.source?.provider !== options.provider || assistant.source.model !== options.model ||
+  if (assistant?.role !== 'assistant' || !assistant.source || assistant.source.provider !== options.provider || assistant.source.model !== options.model ||
       assistant.source.replayState?.response?.antigravityTurn !== prior.receipt || digest(assistant.content) !== prior.answer) return 0
   const start = prior.count + 1
   if (start >= messages.length || !messages.slice(start).every(message => message.role === 'user')) return 0
@@ -41,8 +41,11 @@ export class ConversationPool {
   closing = new Set()
   disposed = false
 
-  constructor(close, { idleMs = 5 * 60_000, limit = 4 } = {}) {
+  releasing = new Map()
+
+  constructor(close, { idleMs = 5 * 60_000, limit = 4, publish } = {}) {
     this.close = close
+    this.publish = publish
     this.idleMs = idleMs
     this.limit = limit
   }
@@ -75,31 +78,43 @@ export class ConversationPool {
     return idle
   }
 
-  retire(resource) {
-    const done = this.close(resource)
+  retire(resource, idle) {
+    const done = this.close(resource).then(clean => {
+      if (clean && idle?.owner && !resource.dirty) this.publish?.(idle)
+    })
     this.closing.add(done)
-    void done.then(() => this.closing.delete(done), () => this.closing.delete(done))
+    if (idle) this.releasing.set(idle.key, done)
+    const settled = () => {
+      this.closing.delete(done)
+      if (idle && this.releasing.get(idle.key) === done) this.releasing.delete(idle.key)
+    }
+    void done.then(settled, settled)
     return done
+  }
+
+  release(key, preserve) {
+    const idle = this.take(key)
+    if (idle) this.retire(idle.resource, preserve ? idle : undefined)
   }
 
   end(call, cursor) {
     this.active.delete(call)
     const { key, route, retain, resource } = call
     if (!cursor || !retain || resource.controller.signal.aborted || resource.dirty || resource.client?.disconnected) return this.retire(resource)
-    if (this.idle.size >= this.limit) this.retire(this.take(this.idle.keys().next().value).resource)
-    const timer = setTimeout(() => this.retire(this.take(key).resource), this.idleMs)
+    if (this.idle.size >= this.limit) this.release(this.idle.keys().next().value, true)
+    const timer = setTimeout(() => this.release(key, true), this.idleMs)
     timer.unref()
-    this.idle.set(key, { route, resource, cursor, timer })
+    this.idle.set(key, { key, owner: call.owner, route, resource, cursor, timer })
   }
 
-  clear() {
-    for (const key of this.idle.keys()) this.retire(this.take(key).resource)
+  clear(preserve = false) {
+    for (const key of this.idle.keys()) this.release(key, preserve)
     for (const call of this.active) call.retain = false
   }
 
   dispose() {
     this.disposed = true
-    this.clear()
+    this.clear(true)
     for (const call of this.active) call.resource.controller.abort()
     return Promise.allSettled(this.closing)
   }

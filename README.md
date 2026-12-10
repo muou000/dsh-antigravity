@@ -10,11 +10,15 @@
 
 1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。已验证 `agy 1.5.23` 和 DSH `0.2.2-rc.5`。
 2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型与子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
-3. 打开 **设置 → 内置插件 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
+3. 打开 **设置 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
 4. 在 DSH 对话的模型选择器中选择 **Antigravity** 及所需模型。对话可使用当前 DSH 会话提供的 MCP 工具和允许加载的 Skill。
 5. 需要单独委派任务时，可以让 DSH 调用 `antigravity_agent`，例如「用 Antigravity 子代理检查这个项目的测试结构」。
 
 模型请求由官方 `agy acp` 处理。插件通过本机 MCP 桥把工具请求交回 DSH。DSH 按当前会话的工具范围和权限执行，下一步把结果交回模型。模型可用性由 ACP 会话和账号权限决定。
+
+主对话空闲 5 分钟后会释放 `agy` 进程。支持 `session/resume` 的 CLI 可以在下次调用时恢复已正常关闭的会话。插件会校验 DSH 中的历史、模型和工具设置，重新连接工具服务并恢复模型和推理档位，然后只发送新增消息。旧版本留下的对话、已编辑或压缩的历史，以及找不到对应 ACP 记录的会话，会从 DSH 记录重建。
+
+重建的文本超过 `agy` 单次请求的字节预算时，插件通过 DSH 原生服务裁剪过长的工具结果，并按需对较早的历史分段生成摘要。当前用户轮及附件保留，原始消息和压缩记录可在 DSH 会话日志中查看。摘要使用 DSH 配置的摘要模型，可能产生额外模型请求。单条输入或无法拆分的消息组仍然过大时，请缩短输入后重试。
 
 子代理接收一条独立任务描述，使用父会话当前工作目录，按照 Antigravity 自己的权限规则执行任务。插件请求 Antigravity 的终端沙箱，拒绝普通任务中需要额外授权的 ACP 请求。沙箱的可用性和实际边界由 Antigravity CLI 与操作系统决定。[Google 沙箱文档](https://antigravity.google/docs/sandbox/)
 

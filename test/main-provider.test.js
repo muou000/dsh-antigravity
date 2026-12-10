@@ -900,6 +900,80 @@ for (const [variant, broadcast, reuse] of [
   })
 }
 
+test('an idle rebuild delegates excess history to DSH, then sends its checkpoint with the current question and image', async t => {
+  const requests = []
+  const oldAnswer = '早先的实验结果。'.repeat(10_000)
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if (mcpServers.length) await discoverTools(mcpServers[0])
+    },
+    onPrompt({ sessionId, prompt }, peer) {
+      requests.push({ prompt, peer, text: prompt.filter(block => block.type === 'text').map(block => block.text).join('\n') })
+      if (requests.length === 1) {
+        peer.notify('session/update', { sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: oldAnswer },
+        } })
+        return { stopReason: 'end_turn' }
+      }
+    },
+  }, { async readImageRequest() { return { data: Uint8Array.of(42), mediaType: 'image/png' } } })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const options = { ...reuseOptions, tools: [marker] }
+  const system = { id: 'sys', role: 'system', content: [{ type: 'text', text: 'Keep all units in SI.' }] }
+  const initial = [system, firstUser]
+  const first = await turn(adapter, { ...options, messages: initial })
+  t.mock.timers.tick(5 * 60_000 + 1)
+
+  const latest = reuseUser('latest', '这样选择对吗 CCS5.5？请核对截图的最后一项。')
+  latest.content.unshift({ type: 'image', attachment: { attachmentId: 'current', name: 'setup.png', mediaType: 'image/png', bytes: 1 } })
+  const reminder = { id: 'clock', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Idle time: 28 minutes.' }] }
+  const history = [...initial, settledAssistant(first), latest, reminder]
+  await assert.rejects(turn(adapter, { ...options, messages: history }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+  assert.equal(requests.length, 1)
+  const checkpoint = { ...reuseUser('checkpoint', 'Validated DSH summary.'), source: { kind: 'compact-checkpoint' } }
+  const recoveredHistory = [system, checkpoint, latest, reminder]
+  const rebuilt = await turn(adapter, { ...options, messages: recoveredHistory })
+  const cold = requests[1]
+  assert.notEqual(cold.peer, requests[0].peer)
+  const bytes = Buffer.byteLength(cold.text)
+  assert.ok(bytes <= 192_000, `agy would truncate this ${bytes}-byte prompt at 192000 bytes`)
+  for (const required of [options.system, system.content[0].text, latest.content[1].text, reminder.content[0].text,
+    'Use the tools from the', 'Treat earlier tool calls and results as history.', 'Respond to the latest user message.']) {
+    assert.ok(cold.text.includes(required), `missing: ${required}`)
+  }
+  assert.deepEqual(cold.prompt.filter(block => block.type === 'image'), [{ type: 'image', mimeType: 'image/png', data: 'Kg==' }])
+  assert.ok(!cold.text.includes(oldAnswer))
+  assert.match(cold.text, /Validated DSH summary\./)
+
+  await turn(adapter, { ...options, messages: [...recoveredHistory, settledAssistant(rebuilt, 'a2'), followup] })
+  const warm = requests[2]
+  assert.equal(warm.peer, cold.peer)
+  assert.ok(warm.text.includes(followup.content[0].text))
+  assert.ok(!warm.text.includes(latest.content[1].text) && !warm.text.includes(options.system))
+  assert.ok(!warm.prompt.some(block => block.type === 'image'))
+})
+
+test('oversized tool results request native recovery only for ordinary session calls', async t => {
+  let submitted = 0
+  const adapter = registerFixture(t, { onPrompt() { submitted++ } })
+  const messages = [question, { role: 'assistant', content: [{ type: 'tool-call', id: 'call-17', name: marker.name, arguments: '{}' }] }, {
+    role: 'tool', toolCallId: 'call-17', content: [{ type: 'text', text: '连续数据🧪'.repeat(20_000) }],
+  }]
+  const original = structuredClone(messages)
+  await assert.rejects(turn(adapter, { ...reuseOptions, messages }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+  await assert.rejects(turn(adapter, { ...reuseOptions, messages, purpose: 'compaction' }), { code: 'PROMPT_TOO_LARGE' })
+  assert.equal(submitted, 0)
+  assert.deepEqual(messages, original)
+})
+
+test('an oversized current question fails before agy can truncate the prompt', async t => {
+  let submitted = 0
+  const adapter = registerFixture(t, { onPrompt() { submitted++ } })
+  const oversized = reuseUser('large', '核'.repeat(64_001))
+  await assert.rejects(turn(adapter, { ...reuseOptions, messages: [oversized] }), { code: 'PROMPT_TOO_LARGE' })
+  assert.equal(submitted, 0)
+})
+
 test('reuse rebuilds aligned history after a catalog refresh', async t => {
   const requests = []
   const adapter = registerFixture(t, {

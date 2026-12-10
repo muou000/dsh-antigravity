@@ -65,9 +65,11 @@ async function checkExtracted() {
   const { default: manifest } = await import(packedExport('/package.json'), { with: { type: 'json' } })
   assert.equal(manifest.name, packageName)
   assert.equal(manifest.dsh.client.platform, 'web')
-  for (const dependency of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-ui-settings-plugins']) {
+  for (const dependency of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-ui-settings']) {
     assert.ok(manifest.dsh.client.inject.includes(dependency), `Missing Client dependency: ${dependency}`)
   }
+  assert.ok(!manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings-plugins'),
+    'The independent settings page must not depend on the built-in plugins section')
   const patch = readFileSync(packedFile(resolve(scriptDir, manifest.dsh.bundle.patch)), 'utf8')
   assert.match(patch, /^\s*-\s+insert:[ \t]*$/m)
   const bundleRows = patch.split(/^[ \t]+-[ \t]+id:[ \t]*/m).slice(1)
@@ -111,7 +113,7 @@ async function checkExtracted() {
   assert.equal(registrations.length, 1)
   assert.equal(registrations[0].id, packageName)
   const client = await registrations[0].factory(name => {
-    if (name === 'react') return {} // The settings tab registers without rendering React.
+    if (name === 'react') return {} // The settings page registers without rendering React.
     if (name === 'zod') return zod
     assert.fail(`Unexpected browser module: ${name}`)
   })
@@ -134,7 +136,7 @@ async function checkExtracted() {
   ])
   let disposeProvider
   let provider
-  let tab
+  let page
   let dispatch
   try {
     hostCtx.provide('connection', { rpc: { intercept(_path, _claims, handler) { dispatch = handler } } })
@@ -195,13 +197,16 @@ async function checkExtracted() {
     clientCtx.provide('remote.settings', {})
     clientCtx.provide('locale', { register() {}, bind: () => key => key })
     clientCtx.provide('slots', {
-      inject(_slot, register) { register() },
-      register(options) { tab = options },
+      inject(slot, register) {
+        assert.equal(slot, 'settings.section')
+        register()
+      },
+      register(options) { page = options },
     })
     await clientCtx.plugin(TypertRegistry)
     await clientCtx.plugin(clientGateway)
     const clientFiber = await clientCtx.plugin(client)
-    assert.deepEqual([tab?.name, tab?.id], ['settings.plugins.tab', 'antigravity'])
+    assert.deepEqual([page?.name, page?.id], ['settings.section', 'antigravity'])
     for (const { namespace, method } of TYPERT.invocations) {
       assert.equal(typeof clientCtx.get(`remote.${namespace}`)?.[method], 'function',
         `Client did not mount ${namespace}/${method}`)
