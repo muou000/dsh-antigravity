@@ -54,6 +54,19 @@ test('summarizes measured balanced regions in surface order, keeping the open us
   assert.deepEqual(h.rows.slice(-current.length).map(r => r.message), current)
 })
 
+test('compacts completed tool groups from the active turn while preserving its human input', async () => {
+  const call = id => ({ role: 'assistant', content: [{ type: 'tool-call', id, name: 'read_file', arguments: '{}' }] })
+  const result = id => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text: big }] })
+  const question = user('Check whether the router decision model usage enters dsh-context.')
+  const h = fixture([question, call('a'), result('a'), call('b'), result('b'), call('c'), result('c')], { turnStart: 0 })
+
+  assert.deepEqual(await h.run(), { kind: 'retry' })
+  assert.deepEqual(h.calls, [[1, 2]])
+  assert.equal(h.rows[0].message, question, 'the current user input stays verbatim')
+  assert.ok(h.rows.some(row => row.message?.source?.kind === 'compact-checkpoint'))
+  assert.ok(measure(h.session.deriveMessages()) <= 180_000)
+})
+
 test('shrinks a rejected native summary range without splitting a tool group', async () => {
   const h = fixture([user(big), assistant(big), user(big), assistant(big), user(big), assistant(big), user('current')], {
     compact({ start, end, replace }) {
@@ -92,7 +105,7 @@ test('passes through other routes, other failures, auxiliary calls and disabled 
 })
 
 test('an oversized current turn cannot spend a summary request or trigger an empty retry', async () => {
-  const h = fixture([user('old'), assistant(big), user(big.repeat(3)), user('notice', 'time-context')])
+  const h = fixture([user('old'), assistant(big), user(big.repeat(3)), user('notice', 'time-context')], { turnStart: 0 })
   assert.equal(await h.run(), 'next'); assert.deepEqual(h.calls, [])
 })
 
