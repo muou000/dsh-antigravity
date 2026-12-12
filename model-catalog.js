@@ -78,30 +78,17 @@ export function reasoningInfo(configOptions) {
   const option = findReasoningOption(configOptions)
   if (!option) return undefined
 
-  const seen = new Set()
-  const efforts = optionValues(option).filter(effort => {
-    if (seen.has(effort.value)) return false
-    seen.add(effort.value)
-    return true
-  })
-  if (efforts.length === 0) return undefined
-
-  const withIndex = efforts.map((effort, index) => ({
-    ...effort,
-    index,
-    rank: EFFORT_RANK.get(normalizedToken(effort.value)),
+  const efforts = optionValues(option).map(({ value, name }) => ({
+    id: value, name, rank: EFFORT_RANK.get(normalizedToken(value)) ?? Number.MAX_SAFE_INTEGER,
   }))
-  withIndex.sort((left, right) => {
-    if (left.rank === undefined && right.rank === undefined) return left.index - right.index
-    if (left.rank === undefined) return 1
-    if (right.rank === undefined) return -1
-    return left.rank - right.rank || left.index - right.index
-  })
+  if (efforts.length === 0) return undefined
+  // Stable sort preserves ACP order for tied ranks and for unknown levels.
+  efforts.sort((left, right) => left.rank - right.rank)
 
   const currentValue = String(option.currentValue ?? option.value ?? '')
-  const defaultEffort = efforts.find(effort => effort.value === currentValue)?.value
+  const defaultEffort = efforts.find(effort => effort.id === currentValue)?.id
   return {
-    efforts: withIndex.map(({ value, name }) => ({ id: value, name })),
+    efforts: efforts.map(({ id, name }) => ({ id, name })),
     ...(defaultEffort ? { defaultEffort } : {}),
   }
 }
