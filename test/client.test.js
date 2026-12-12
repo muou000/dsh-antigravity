@@ -90,7 +90,7 @@ async function loadPlugin(react) {
   })
 }
 
-async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en' } = {}) {
+async function mount(t, { api = {}, settings = {}, inspectMount, watchSettings, language = 'en' } = {}) {
   const { react, component } = hookFixture()
   let entry, dictionary, dynamicInject
   const locales = new Map()
@@ -110,7 +110,7 @@ async function mount(t, { api = {}, settings = {}, inspectMount, language = 'en'
         events.push('bind')
         return { settingsNamespace: async () => ok(settingsNs), ...api }
       },
-      $on(event) { assert.equal(event, 'settings/document-updated'); return () => {} },
+      $on(event, fn) { assert.equal(event, 'settings/document-updated'); return watchSettings?.(fn) ?? (() => {}) },
     },
     effect: setup => setup(),
     inject(dependencies, callback) {
@@ -258,7 +258,9 @@ test('persists the Antigravity subagent switch in the Host-provided settings nam
   assert.equal(toggle.props.checked, true)
   assert.equal(toggle.props['aria-label'], text.subagent)
   toggle.props.onChange({ target: { checked: false } })
+  assert.ok(hasText(subagent.render(), text.saving))
   tree = await subagent.settle()
+  assert.ok(!hasText(tree, text.saving))
   toggle = one(tree, e => e.props.role === 'switch')
   assert.equal(toggle.props.checked, false)
   assert.deepEqual(writes, [{ ns: settingsNs, revision: 3, operations: [
@@ -344,7 +346,7 @@ test('the browser mounts the same wire types and method signatures as the Host',
   assert.ok(!reply.safeParse({ ...accountStatus(quota), extra: true }).success)
 })
 
-test('login and catalog work during a settings read failure; refresh restores switches', async t => {
+test('login and catalog work during a settings read failure; refresh restores both switch sections', async t => {
   let reads = 0
   const forces = []
   const { section, text } = await mount(t, {
@@ -354,9 +356,11 @@ test('login and catalog work during a settings read failure; refresh restores sw
     },
     settings: { describe: async () => ++reads === 1 ? fail('settings/unavailable') : settingsView(4, ['b']) },
   })
+  const subagent = section('Subagent')
   const models = section('Models')
   let tree = await models.settle()
   assert.ok(hasText(tree, text.settingsFailed))
+  assert.ok(hasText(subagent.render(), text.settingsFailed))
   assert.ok(hasText(tree, 'Model A'))
   assert.equal(switches(tree).length, 0, 'unknown settings do not imply enabled models')
   const login = section('Login')
@@ -369,7 +373,35 @@ test('login and catalog work during a settings read failure; refresh restores sw
   assert.deepEqual(forces, [false, true])
   assert.equal(reads, 2)
   assert.ok(!hasText(tree, text.settingsFailed))
+  assert.ok(!hasText(subagent.render(), text.settingsFailed))
+  assert.equal(switches(subagent.render()).length, 1)
   assert.deepEqual(switches(tree).map(e => e.props.checked), [true, false])
+})
+
+test('both switch sections share one settings subscription and ignore a superseded failure', async t => {
+  const initial = Promise.withResolvers()
+  const listeners = new Set()
+  let reads = 0
+  const { section, text } = await mount(t, {
+    api: { models: async () => ok(catalog) },
+    settings: { describe: async () => ++reads === 1 ? initial.promise : settingsView(2, ['b']) },
+    watchSettings(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+  })
+  const subagent = section('Subagent')
+  const models = section('Models')
+  t.after(() => assert.equal(listeners.size, 0))
+  subagent.render()
+  await models.settle()
+  assert.equal(listeners.size, 1)
+  assert.equal(reads, 1)
+  const [refresh] = listeners
+  await refresh()
+  initial.resolve(fail('settings/unavailable'))
+  const tree = await subagent.settle()
+  assert.equal(reads, 2)
+  assert.ok(!hasText(tree, text.settingsFailed))
+  assert.ok(!switches(tree)[0].props['aria-disabled'])
+  assert.deepEqual(switches(models.render()).map(e => e.props.checked), [true, false])
 })
 
 test('read-only profiles disable model switches and still show the catalog', async t => {
@@ -587,6 +619,36 @@ test('successful login refreshes quota and ignores the status reply from before 
   waiting.resolve(ok(accountStatus({ state: 'auth', groups: [] }, { catalog: 'auth' })))
   tree = await quota.settle()
   assert.ok(hasText(tree, '25% remaining') && !hasText(tree, text.quotaAuth))
+})
+
+test('signing in again does not show the previous account quota or fall back to its models', async t => {
+  const pending = Promise.withResolvers()
+  let signedInAgain = false
+  const { section, text } = await mount(t, { api: {
+    status: async () => signedInAgain ? pending.promise : ok(accountStatus({ state: 'available', updatedAt: 1,
+      groups: [{ name: 'Gemini', windows: [{ label: 'weekly', remainingPercent: 75 }] }],
+    })),
+    models: async () => signedInAgain ? fail('antigravity/models-failed') : ok(catalog),
+    beginLogin: async id => handle(id),
+    submitLogin: async () => { signedInAgain = true; return ok(true) },
+  }, settings: { describe: async () => settingsView(1, []) } })
+  const models = section('Models')
+  const quota = section('Quota')
+  const login = section('Login')
+  assert.ok(hasText(await models.settle(), 'Model A'))
+  assert.ok(hasText(await quota.settle(), '75% remaining'))
+  await button(login.render(), text.signInAgain).props.onClick()
+  const form = await login.settle()
+  one(form, e => e.type === 'input').props.ref.current = { value: 'synthetic-code' }
+  await one(form, e => e.type === 'form').props.onSubmit({ preventDefault() {} })
+  const checking = await quota.settle()
+  assert.ok(hasText(checking, text.quotaLoading))
+  assert.ok(!hasText(checking, '75% remaining') && !hasText(checking, text.quotaUpdated))
+  assert.ok(!hasText(checking, text.catalogAcp))
+  const failed = await models.settle()
+  assert.ok(hasText(failed, text.loadFailed) && !hasText(failed, 'Model A'))
+  pending.resolve(ok(accountStatus({ state: 'unavailable', groups: [] }, { catalog: 'unavailable' })))
+  assert.ok(hasText(await quota.settle(), text.quotaUnavailable))
 })
 
 test('closing before begin settles immediately cancels the client-generated attempt id', async t => {

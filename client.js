@@ -404,43 +404,47 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function Subagent({ ops, t }) {
-      const heading = useId()
+    function useSettings(ops, refreshCount) {
       const [snapshot, setSnapshot] = useState(null)
       const [settingsLoading, setSettingsLoading] = useState(true)
       const [settingsError, setSettingsError] = useState(false)
-      const [saveError, setSaveError] = useState(false)
-      const [saving, setSaving] = useState(false)
-      const saveLock = useRef(false)
+      function accept(next) {
+        setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
+        setSettingsError(false)
+      }
       useEffect(() => {
         let live = true
+        let read = 0
         async function refreshSettings() {
+          const request = ++read
           try {
             const current = await ops.readSettings()
-            if (live) {
-              setSnapshot(previous => !previous || current.view.revision >= previous.view.revision ? current : previous)
-              setSettingsError(false)
-            }
-          } catch {
-            if (live) setSettingsError(true)
-          } finally {
-            if (live) setSettingsLoading(false)
-          }
+            if (live && read === request) accept(current)
+          } catch { if (live && read === request) setSettingsError(true) }
+          finally { if (live && read === request) setSettingsLoading(false) }
         }
         setSettingsLoading(true)
         const stop = ops.watchSettings(refreshSettings)
         void refreshSettings()
         return () => { live = false; stop() }
-      }, [ops])
+      }, [ops, refreshCount])
+      const switchesKnown = Boolean(snapshot && !settingsError && !settingsLoading)
+      return { snapshot, accept, settingsLoading, settingsError, switchesKnown, canToggle: switchesKnown && snapshot.writable }
+    }
+
+    function Subagent({ ops, t, settings }) {
+      const heading = useId()
+      const { snapshot, accept, settingsLoading, settingsError, canToggle } = settings
+      const [saveError, setSaveError] = useState(false)
+      const [saving, setSaving] = useState(false)
+      const saveLock = useRef(false)
       async function persist(enabled) {
-        const known = Boolean(snapshot && !settingsError && !settingsLoading)
-        if (saveLock.current || !known || !snapshot.writable) return
+        if (saveLock.current || !canToggle) return
         saveLock.current = true
         setSaving(true)
         setSaveError(false)
         try {
-          const next = await ops.setSubagentEnabled(snapshot, enabled)
-          setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
+          accept(await ops.setSubagentEnabled(snapshot, enabled))
         } catch {
           setSaveError(true)
         } finally {
@@ -448,15 +452,14 @@ window.__ModuleLoader__.load({
           setSaving(false)
         }
       }
-      const known = Boolean(snapshot && !settingsError && !settingsLoading)
       const enabled = snapshot ? ops.subagentEnabled(snapshot.view) : true
-      const canToggle = known && snapshot.writable
       return h('section', { className: 'agy-card agy-account', 'aria-labelledby': heading },
         h('div', { className: 'agy-toolbar' },
           h('div', { className: 'agy-account-copy' },
             h('h4', { className: 'agy-item-heading', id: heading }, t('subagent')),
             h('p', { className: 'agy-note', role: 'status' }, t('subagentHelp')),
             !enabled && h('p', { className: 'agy-note' }, t('subagentDisabled')),
+            saving && message(t('saving')),
             settingsLoading && message(t('settingsLoading')),
             settingsError && message(t('settingsFailed'), true),
             saveError && message(t('saveFailed'), true)),
@@ -674,10 +677,11 @@ window.__ModuleLoader__.load({
       const heading = useId()
       const [refreshCount, setRefreshCount] = useState(0)
       const [request, setRequest] = useState({ pending: true })
-      const [diagnostics, setDiagnostics] = useState(null)
+      const [connection, setConnection] = useState(null)
+      const diagnostics = connection?.refreshKey === refreshKey ? connection : null
       const statusSequence = useRef(0)
       function updateDiagnostics({ cli, version, catalog }, sequence) {
-        setDiagnostics(previous => !previous || sequence > previous.sequence ? { cli, version, catalog, sequence } : previous)
+        setConnection(previous => !previous || sequence > previous.sequence ? { cli, version, catalog, sequence, refreshKey } : previous)
       }
       useEffect(() => {
         let live = true
@@ -685,9 +689,9 @@ window.__ModuleLoader__.load({
         setRequest(previous => ({ ...previous, pending: true, failed: false }))
         ops.status(refreshKey > 0 || refreshCount > 0).then(data => {
           if (!live) return
-          setRequest({ data })
+          setRequest({ data, refreshKey })
           updateDiagnostics(data, sequence)
-        }).catch(() => { if (live) setRequest({ failed: true }) })
+        }).catch(() => { if (live) setRequest({ failed: true, refreshKey }) })
         return () => { live = false }
       }, [ops, refreshCount, refreshKey])
       useEffect(() => {
@@ -700,7 +704,7 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
         return () => { live = false }
       }, [ops, catalogRevision])
-      const { data, failed, pending } = request
+      const { data, failed, pending } = request.refreshKey === refreshKey ? request : { pending: true }
       const quota = data?.quota
       const authorized = quota?.state === 'available' || diagnostics?.catalog === 'acp'
       useEffect(() => { setAuthorized(authorized) }, [authorized, setAuthorized])
@@ -731,45 +735,25 @@ window.__ModuleLoader__.load({
               h('dd', { className: 'agy-note' }, t(catalogStatus[diagnostics?.catalog] ?? 'statusUnknown'))))))
     }
 
-    function Models({ ops, t, refreshKey, setCatalogRevision }) {
+    function Models({ ops, t, settings, refreshKey, refreshCount, setRefreshCount, setCatalogRevision }) {
       const heading = useId()
-      const [catalog, setCatalog] = useState(null)
-      const [snapshot, setSnapshot] = useState(null)
+      const { snapshot, accept, settingsLoading, settingsError, switchesKnown, canToggle } = settings
+      const [result, setResult] = useState(null)
+      // Keep the last good list across manual retries, never across sign-ins.
+      const catalog = result?.refreshKey === refreshKey ? result.models : null
       const [loading, setLoading] = useState(true)
-      const [settingsLoading, setSettingsLoading] = useState(true)
       const [saving, setSaving] = useState(false)
       const [catalogError, setCatalogError] = useState(false)
-      const [settingsError, setSettingsError] = useState(false)
       const [saveError, setSaveError] = useState(null)
-      const [refreshCount, setRefreshCount] = useState(0)
       const saveLock = useRef(false)
       const lastManualRefresh = useRef(0)
-      useEffect(() => {
-        let live = true
-        let read = 0
-        async function refreshSettings() {
-          const request = ++read
-          try {
-            const current = await ops.readSettings()
-            if (live && read === request) {
-              setSnapshot(previous => !previous || current.view.revision >= previous.view.revision ? current : previous)
-              setSettingsError(false)
-            }
-          } catch { if (live && read === request) setSettingsError(true) }
-          finally { if (live && read === request) setSettingsLoading(false) }
-        }
-        setSettingsLoading(true)
-        const stop = ops.watchSettings(refreshSettings)
-        void refreshSettings()
-        return () => { live = false; stop() }
-      }, [ops, refreshCount])
       useEffect(() => {
         let live = true
         setLoading(true)
         setCatalogError(false)
         const force = refreshCount !== lastManualRefresh.current
         lastManualRefresh.current = refreshCount
-        ops.models(force).then(models => { if (live) setCatalog(models) })
+        ops.models(force).then(models => { if (live) setResult({ models, refreshKey }) })
           .catch(() => { if (live) setCatalogError(true) })
           .finally(() => {
             if (!live) return
@@ -779,19 +763,16 @@ window.__ModuleLoader__.load({
         return () => { live = false }
       }, [ops, refreshCount, refreshKey, setCatalogRevision])
       async function persist(id, enabled) {
-        if (saveLock.current || !snapshot?.writable || settingsError || settingsLoading) return
+        if (saveLock.current || !canToggle) return
         saveLock.current = true
         setSaving(true)
         setSaveError(null)
         try {
-          const next = await ops.setEnabled(snapshot, id, enabled)
-          setSnapshot(previous => !previous || next.view.revision >= previous.view.revision ? next : previous)
+          accept(await ops.setEnabled(snapshot, id, enabled))
         } catch { setSaveError(id) }
         finally { saveLock.current = false; setSaving(false) }
       }
       const disabled = new Set(ops.disabledIds(snapshot?.view))
-      const switchesKnown = Boolean(snapshot && !settingsError && !settingsLoading)
-      const canToggle = switchesKnown && snapshot.writable
       const catalogLoaded = !loading && !catalogError && catalog !== null
       const rows = new Map(catalog?.map(model => [model.id, model]))
       for (const id of disabled) if (!rows.has(id)) rows.set(id, { id, name: id, unavailable: true })
@@ -845,16 +826,18 @@ window.__ModuleLoader__.load({
 
     function SettingsPage({ ops, t }) {
       const [refreshKey, setRefreshKey] = useState(0)
+      const [refreshCount, setRefreshCount] = useState(0)
+      const settings = useSettings(ops, refreshCount)
       const [catalogRevision, setCatalogRevision] = useState(0)
       const [authorized, setAuthorized] = useState(false)
       return h('section', { className: 'agy-settings' },
         h('style', null, settingsStyles),
         h('h3', { className: 'agy-title' }, t('pageTitle')),
         h('p', { className: 'agy-tip agy-note' }, t('agentTipBefore'), h('code', null, 'antigravity_agent'), t('agentTipAfter')),
-        h(Subagent, { ops, t }),
+        h(Subagent, { ops, t, settings }),
         h(Login, { ops, t, authorized, onSuccess: () => setRefreshKey(n => n + 1) }),
         h(Quota, { ops, t, refreshKey, catalogRevision, setAuthorized }),
-        h(Models, { ops, t, refreshKey, setCatalogRevision }))
+        h(Models, { ops, t, settings, refreshKey, refreshCount, setRefreshCount, setCatalogRevision }))
     }
     return {
       inject: ['slots', 'locale', 'remote', 'remote.settings'],
