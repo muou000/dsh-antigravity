@@ -52,91 +52,15 @@ async function closeSession(client, initialized, sessionId) {
   await client.close()
 }
 
-async function readModelFallback(subprocess, cwd, signal) {
-  const executable = await subprocess.resolveExecutable('agy', undefined, signal)
-  const handle = subprocess.spawn({ argv: [executable, 'models'], cwd, signal, graceMs: 1_000, stdio: {
-    stdin: 'ignore', stdout: { maxBytes: 256 * 1024 }, stderr: { maxBytes: 8 * 1024 },
-  } })
-  try {
-    const exit = await handle.done
-    if (exit.exitCode !== 0) throw new Error('agy models unavailable')
-    const { text } = await handle.collected.stdout.readFrom(0)
-    const models = new Map()
-    for (const line of text.split(/\r?\n/)) {
-      const [id, ...labels] = line.trim().split(/\t+/)
-      if (/^[a-z\d][a-z\d._:-]*$/i.test(id) && !models.has(id)) {
-        models.set(id, { id, name: labels.join('\t').trim() || id })
-      }
-    }
-    if (!models.size) throw new Error('No models returned')
-    return [...models.values()]
-  } finally {
-    await handle.waitForExit()
-  }
-}
-
-export function createAgyCatalog(subprocess, cwd) {
-  let entry
-  let disposed = false
-
-  async function inspect(signal) {
-    let client, initialized, sessionId
-    try {
-      ({ client, initialized } = await startAcpClient(subprocess, { cwd, signal, clientInfo: ACP_CLIENT_INFO, timeoutMs: SETUP_MS }))
-      const session = await newSession(client, cwd, signal, id => { sessionId = id })
-      const rows = optionValues(findModelOption(session.configOptions))
-      if (!rows.length) throw new Error('ACP returned no models')
-      return { source: 'acp', models: rows.map(({ value, name }) => ({ id: value, name })) }
-    } finally {
-      await closeSession(client, initialized, sessionId)
-    }
-  }
-
-  function get(refresh = false) {
-    if (disposed) throw new Error('Antigravity plugin has unloaded.')
-    if (entry && !refresh && Date.now() < entry.retryAt) return entry.promise
-    if (refresh) entry?.controller.abort()
-    const current = { controller: new AbortController(), retryAt: Infinity, source: 'unknown' }
-    const signal = AbortSignal.any([current.controller.signal, AbortSignal.timeout(60_000)])
-    current.promise = (async () => {
-      try {
-        const result = await inspect(signal)
-        current.source = result.source
-        return result.models
-      } catch (error) {
-        if (current.controller.signal.aborted) throw error
-        try {
-          const models = await readModelFallback(subprocess, cwd, signal)
-          current.source = 'cli'
-          return models
-        } catch {
-          current.source = isAuthError(error) ? 'auth' : 'unavailable'
-          current.retryAt = Date.now() + 1_000
-          throw publicError(current.source === 'auth' ? 'AUTH' : 'DISCOVERY_FAILED',
-            current.source === 'auth' ? 'Antigravity requires sign-in.' : 'Could not discover Antigravity models.')
-        }
-      }
-    })()
-    void current.promise.catch(() => {})
-    entry = current
-    return current.promise
-  }
-
-  return {
-    get,
-    get source() { return entry?.source ?? 'unknown' },
-    dispose() { disposed = true; entry?.controller.abort() },
-  }
-}
-
-function disabledModels(config) {
-  const setting = config.disabledModels
-  return new Set((typeof setting?.get === 'function' ? setting.get() : setting) ?? [])
+export function disabledModelIds(config) {
+  const setting = config?.disabledModels
+  const ids = typeof setting?.get === 'function' ? setting.get() : setting
+  return new Set(Array.isArray(ids) ? ids : [])
 }
 
 async function selectModel(client, session, config, signal) {
   const option = findModelOption(session.configOptions)
-  const disabled = disabledModels(config)
+  const disabled = disabledModelIds(config)
   const values = optionValues(option).filter(entry => !disabled.has(entry.value))
   if (!option || !values.length) throw publicError('NO_MODEL', 'Enable a model in Antigravity settings and try again.')
   const current = option.currentValue ?? option.value

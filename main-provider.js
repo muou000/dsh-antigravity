@@ -2,6 +2,7 @@ import { resolve as resolvePath, isAbsolute, basename, dirname, extname } from '
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
 import { startAcpClient } from './acp-client.js'
+import { disabledModelIds } from './antigravity-agent.js'
 import { agyProcessCwd } from './agy-cwd.js'
 import { createHash, randomUUID } from 'node:crypto'
 import manifest from './package.json' with { type: 'json' }
@@ -31,7 +32,6 @@ const clientInfo = { name: 'dsh-antigravity', version: manifest.version }
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
-const MAX_DIAGNOSTIC_CHARS = 2048
 const REQUEST_TIMEOUT_MS = 180_000
 const SHUTDOWN_GRACE_MS = 5_000
 const CLOSE_TIMEOUT_MS = 10_000
@@ -264,46 +264,34 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
   return content
 }
 
-async function runModels(subprocess, cwd) {
-  const executable = await subprocess.resolveExecutable('agy')
+async function runModels(subprocess, cwd, lifetime) {
+  const signal = AbortSignal.any([lifetime, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+  const executable = await subprocess.resolveExecutable('agy', undefined, signal)
+  signal.throwIfAborted()
   const handle = subprocess.spawn({
     argv: [executable, 'models'],
+    signal,
     cwd: agyProcessCwd(cwd),
     stdio: {
       stdin: 'ignore',
       stdout: { maxBytes: 4 * 1024 * 1024 },
-      stderr: { maxBytes: 256 * 1024 },
+      stderr: 'ignore',
     },
     graceMs: SHUTDOWN_GRACE_MS,
   })
-  let timer
   try {
-    const result = await Promise.race([
-      handle.done,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          try { handle.terminate() } catch {}
-          reject(new Error('agy models timed out'))
-        }, REQUEST_TIMEOUT_MS)
-      }),
-    ])
+    const result = await waitForCatalog(handle.done, signal)
+    if (result.exitCode !== 0) throw new Error('agy models failed')
     const output = handle.collected.stdout ? await handle.collected.stdout.readFrom(0) : { text: '' }
-    const errorOutput = handle.collected.stderr ? await handle.collected.stderr.readFrom(0) : { text: '' }
-    if (result.exitCode !== 0) {
-      const detail = boundedDiagnostic(errorOutput.text, output.text)
-      throw new Error(`agy models exited with code ${String(result.exitCode)}${detail ? `: ${detail}` : ''}`)
-    }
     const models = parseModels(output.text)
     if (models.length === 0) throw new LlmError('agy models returned no recognizable model entries', 'DISCOVERY_FAILED')
     return models
   } finally {
-    clearTimeout(timer)
+    if (signal.aborted) {
+      try { handle.terminate() } catch {}
+    }
     try { await handle.waitForExit() } catch {}
   }
-}
-
-function boundedDiagnostic(...values) {
-  return values.map(value => String(value ?? '').trim()).filter(Boolean).join('\n').slice(-MAX_DIAGNOSTIC_CHARS)
 }
 
 function parseModels(output) {
@@ -327,13 +315,13 @@ function modelOption(configOptions, model) {
   return optionValues(option).some(value => value.value === model) ? option : undefined
 }
 
-async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
+async function withCatalogSession(subprocess, cwd, signal, inspect, onCapabilities) {
   let client
   let sessionId
   let closeSupported = false
   let updatedConfigOptions
   try {
-    const spawned = await startAcpClient(subprocess, { cwd, clientInfo })
+    const spawned = await startAcpClient(subprocess, { cwd, clientInfo, signal })
     client = spawned.client
     const { initialized } = spawned
     client.onUpdate = params => {
@@ -377,23 +365,24 @@ async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
   }
 }
 
-async function discoverModels(subprocess, cwd) {
+async function discoverModels(subprocess, cwd, signal) {
   let supportsImages
   try {
-    const catalog = await withCatalogSession(subprocess, cwd, ({ models, currentId, initialOptions }) => ({
+    const catalog = await withCatalogSession(subprocess, cwd, signal, ({ models, currentId, initialOptions }) => ({
       models: models.map(model => modelFromOption(model, model.value === currentId ? initialOptions : undefined)),
       defaultModelId: models.some(model => model.value === currentId) ? currentId : undefined,
       reasoningProbes: new Map(),
     }), image => { supportsImages = image })
     return { ...catalog, supportsImages, source: 'acp' }
   } catch (acpError) {
+    signal.throwIfAborted()
     try {
-      return { models: await runModels(subprocess, cwd), supportsImages, source: 'cli' }
-    } catch (cliError) {
-      throw new LlmError(
-        `Unable to discover Antigravity models from ACP (${String(acpError?.message ?? acpError)}) or agy models (${String(cliError?.message ?? cliError)})`,
-        asLlmError(acpError).code === 'AUTH' ? 'AUTH' : 'DISCOVERY_FAILED',
-      )
+      return { models: await runModels(subprocess, cwd, signal), supportsImages, source: 'cli' }
+    } catch {
+      signal.throwIfAborted()
+      const failure = asLlmError(acpError)
+      if (failure.code === 'AUTH') throw failure
+      throw new LlmError('Could not discover Antigravity models via ACP or agy models. Check Settings → Antigravity.', 'DISCOVERY_FAILED')
     }
   }
 }
@@ -402,16 +391,17 @@ function modelModalities(supportsImages) {
   return supportsImages === undefined ? {} : { inputModalities: supportsImages ? ['text', 'image'] : ['text'] }
 }
 
-function reasoningFor(subprocess, cwd, catalog, model) {
+function reasoningFor(subprocess, cwd, catalog, model, lifetime) {
   if (!model || !catalog.reasoningProbes || model.id === catalog.defaultModelId) return model?.reasoning
   const probes = catalog.reasoningProbes
   if (!probes.has(model.id)) {
-    const probe = withCatalogSession(subprocess, cwd, async ({ optionsFor }) => reasoningInfo(await optionsFor(model.id)))
+    const probe = withCatalogSession(subprocess, cwd, lifetime, async ({ optionsFor }) => reasoningInfo(await optionsFor(model.id)))
       .then(reasoning => {
         if (reasoning) model.reasoning = reasoning
         return reasoning
       })
       .catch(() => {
+        lifetime.throwIfAborted()
         // A transient failure leaves this model eligible for the next lookup.
         probes.delete(model.id)
         return undefined
@@ -566,6 +556,8 @@ async function closeConversation(resource) {
 const CATALOG_RETRY_DELAY_MS = 1000
 
 class AntigravityAdapter extends LlmAdapter {
+  discovery = new AbortController()
+
   constructor(subprocess, attachments, sessions, config, cursorStore) {
     super()
     this.subprocess = subprocess
@@ -582,6 +574,7 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   refreshCatalog() {
+    if (this.discovery.signal.aborted) return
     this.cursorStore?.clear()
     this.conversations.clear()
     this.catalog = undefined
@@ -589,10 +582,12 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   catalogFor(cwd = process.cwd()) {
+    const { signal } = this.discovery
+    if (signal.aborted) return Promise.reject(signal.reason)
     const cached = this.catalog
     if (cached?.cwd === cwd && performance.now() < cached.retryAt) return cached.promise
 
-    const promise = discoverModels(this.subprocess, cwd)
+    const promise = discoverModels(this.subprocess, cwd, signal)
     const entry = { cwd, promise, retryAt: Infinity }
     this.catalog = entry
     // Discovery starts eagerly. A late rejection may only expire its own entry.
@@ -613,14 +608,9 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async dispose() {
-    await this.conversations.dispose()
+    this.discovery.abort(new LlmError('Antigravity adapter is closed.', 'ABORTED'))
+    await Promise.allSettled([this.conversations.dispose(), this.catalog?.promise])
     this.cursorStore?.close()
-  }
-
-  disabledModelIds() {
-    const setting = this.config?.disabledModels
-    const ids = typeof setting?.get === 'function' ? setting.get() : setting
-    return new Set(Array.isArray(ids) ? ids : [])
   }
 
   workspaceFor(sessionId) {
@@ -647,7 +637,7 @@ class AntigravityAdapter extends LlmAdapter {
 
   async listModels(provider) {
     const { models, supportsImages } = await this.catalogFor()
-    const disabledModels = this.disabledModelIds()
+    const disabledModels = disabledModelIds(this.config)
     return models.filter(model => !disabledModels.has(model.id))
       .map(model => ({ provider, ...model, ...modelModalities(supportsImages) }))
   }
@@ -655,7 +645,7 @@ class AntigravityAdapter extends LlmAdapter {
   async resolveModel(provider, model, signal, cwd = process.cwd(), catalog = this.catalogFor(cwd)) {
     const state = await waitForCatalog(catalog, signal)
     const selected = this.routeModel(model, state)
-    const reasoning = await waitForCatalog(reasoningFor(this.subprocess, cwd, state, selected), signal)
+    const reasoning = await waitForCatalog(reasoningFor(this.subprocess, cwd, state, selected, this.discovery.signal), signal)
     return {
       provider,
       id: model,
@@ -681,7 +671,7 @@ class AntigravityAdapter extends LlmAdapter {
       DEFAULT_MODEL,
       defaultModelId,
     )
-    const disabledModels = this.disabledModelIds()
+    const disabledModels = disabledModelIds(this.config)
     if (disabledModels.has(model) || disabledModels.has(info?.id)) {
       throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Antigravity.`, 'MODEL_DISABLED')
     }

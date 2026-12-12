@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
-import { createAgyCatalog } from '../antigravity-agent.js'
+import { createMainAdapter } from '../main-provider.js'
 
 // Use the actual catalog for discovery, retry and fallback. The fake subprocess
 // controls CLI exit order, while the test clock handles the retry window.
 function fixture(t, nextExit, { auth = false } = {}) {
   let now = 1000
-  t.mock.method(Date, 'now', () => now)
+  t.mock.method(performance, 'now', () => now)
   const launches = []
   const failures = []
   const subprocess = {
@@ -45,41 +45,71 @@ function fixture(t, nextExit, { auth = false } = {}) {
       }
     },
   }
-  const catalog = createAgyCatalog(subprocess, process.cwd())
-  t.after(() => { catalog.dispose(); assert.deepEqual(failures, []) })
-  return { catalog, launches, advance(ms) { now += ms } }
+  const adapter = createMainAdapter({ subprocess }, {})
+  t.after(async () => { await adapter.dispose(); assert.deepEqual(failures, []) })
+  return { adapter, launches, advance(ms) { now += ms } }
 }
 
 const discovered = [{ id: 'sample', name: 'Sample' }]
 const discoveryFailed = { code: 'DISCOVERY_FAILED' }
 
+for (const phase of ['acp', 'models']) test(`unloading stops ${phase} discovery without starting a fallback`, { timeout: 3000 }, async () => {
+  const started = Promise.withResolvers()
+  const exit = Promise.withResolvers()
+  const stdout = new PassThrough()
+  const launches = []
+  const finish = () => { stdout.end(); exit.resolve({ exitCode: 1 }) }
+  const adapter = createMainAdapter({ subprocess: {
+    async resolveExecutable(name) { return name },
+    spawn({ argv }) {
+      launches.push(argv[1])
+      if (argv[1] !== phase) throw new Error('ACP unavailable')
+      started.resolve()
+      return { stdout, stdin: { write() {}, end: finish }, terminate: finish, done: exit.promise,
+        waitForExit: () => exit.promise, collected: {} }
+    },
+  } }, {})
+  const result = assert.rejects(adapter.catalogFor(), { code: 'ABORTED' })
+  await started.promise
+  try {
+    await adapter.dispose()
+    assert.ok(stdout.writableEnded)
+    await assert.rejects(adapter.catalogFor(), { code: 'ABORTED' })
+  } finally {
+    finish()
+    await result
+  }
+  assert.deepEqual(launches, phase === 'acp' ? ['acp'] : ['acp', 'models'])
+})
+
 test('concurrent catalog readers share one retry after the one-second failure backoff', async t => {
   let exit = 1
-  const { catalog, launches, advance } = fixture(t, () => exit)
-  await assert.rejects(catalog.get(), discoveryFailed)
-  assert.equal(catalog.source, 'unavailable')
+  const { adapter, launches, advance } = fixture(t, () => exit)
+  await assert.rejects(adapter.catalogFor(), discoveryFailed)
+  assert.equal(adapter.catalogSource, 'unavailable')
   exit = 0
   advance(999)
-  await assert.rejects(catalog.get(), discoveryFailed)
+  await assert.rejects(adapter.catalogFor(), discoveryFailed)
   assert.deepEqual(launches, ['acp', 'models'])
   advance(1)
-  const first = catalog.get()
-  const second = catalog.get()
+  const first = adapter.catalogFor()
+  const second = adapter.catalogFor()
   assert.equal(first, second)
-  assert.deepEqual(await first, discovered)
-  assert.equal(catalog.source, 'cli')
+  assert.deepEqual((await first).models, discovered)
+  assert.equal(adapter.catalogSource, 'cli')
   advance(60_000)
-  assert.deepEqual(await catalog.get(), discovered)
+  assert.deepEqual(await adapter.settingsModels(), discovered)
   assert.deepEqual(launches, ['acp', 'models', 'acp', 'models'])
 })
 
 test('manual catalog refresh immediately retries during the failure backoff', async t => {
   let exit = 1
-  const { catalog, launches } = fixture(t, () => exit)
-  await assert.rejects(catalog.get(), discoveryFailed)
+  const { adapter, launches } = fixture(t, () => exit)
+  await assert.rejects(adapter.catalogFor(), discoveryFailed)
   exit = 0
-  assert.deepEqual(await catalog.get(true), discovered)
-  assert.equal(catalog.source, 'cli')
+  adapter.refreshCatalog()
+  assert.deepEqual(await adapter.settingsModels(), discovered)
+  assert.equal(adapter.catalogSource, 'cli')
   assert.deepEqual(launches, ['acp', 'models', 'acp', 'models'])
 })
 
@@ -87,32 +117,33 @@ test('a superseded catalog rejection cannot replace or expire a refreshed catalo
   const started = Promise.withResolvers()
   const pending = Promise.withResolvers()
   let first = true
-  const { catalog, launches, advance } = fixture(t, () => {
+  const { adapter, launches, advance } = fixture(t, () => {
     if (!first) return 0
     first = false
     started.resolve()
     return pending.promise
   })
-  const original = catalog.get()
+  const original = adapter.catalogFor()
   try {
     await started.promise
-    assert.deepEqual(await catalog.get(true), discovered)
+    adapter.refreshCatalog()
+    assert.deepEqual(await adapter.settingsModels(), discovered)
   } finally { pending.resolve(1) }
   await assert.rejects(original, discoveryFailed)
   advance(1000)
-  assert.equal(catalog.source, 'cli')
-  assert.deepEqual(await catalog.get(), discovered)
+  assert.equal(adapter.catalogSource, 'cli')
+  assert.deepEqual(await adapter.settingsModels(), discovered)
   assert.deepEqual(launches, ['acp', 'models', 'acp', 'models'])
 })
 
 test('catalog preserves the sanitized sign-in state if ACP requires auth and CLI fallback fails', async t => {
-  const { catalog, launches } = fixture(t, () => 1, { auth: true })
-  await assert.rejects(catalog.get(), error => {
+  const { adapter, launches } = fixture(t, () => 1, { auth: true })
+  await assert.rejects(adapter.catalogFor(), error => {
     assert.equal(error.code, 'AUTH')
     assert.match(error.message, /sign-in/i)
     assert.doesNotMatch(error.message, /Private fixture diagnostic/)
     return true
   })
-  assert.equal(catalog.source, 'auth')
+  assert.equal(adapter.catalogSource, 'auth')
   assert.deepEqual(launches, ['acp', 'models'])
 })

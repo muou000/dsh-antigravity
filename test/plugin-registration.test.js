@@ -2,11 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { setImmediate as nextTick } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { apply, Config, inject, name } from '../index.js'
-import { createAgyCatalog } from '../antigravity-agent.js'
+import { createMainAdapter } from '../main-provider.js'
+import { TEXT_BUDGET, promptBytes } from '../prompt-budget.js'
 
 const defaultModel = 'gemini-4-neon'
 const otherModel = 'claude-4-opus'
@@ -484,13 +487,14 @@ test('model discovery prefers ACP and falls back to CLI after ACP auth fails', a
       async waitForExit() {},
     }),
   })
-  const catalog = createAgyCatalog(f.subprocess, workspace)
-  t.after(() => { catalog.dispose(); assert.deepEqual(f.failures, []) })
-  assert.deepEqual(await catalog.get(), [{ id: 'fallback-model', name: 'Fallback Model' }])
-  assert.equal(catalog.source, 'cli')
+  const adapter = createMainAdapter({ subprocess: f.subprocess }, {})
+  t.after(async () => { await adapter.dispose(); assert.deepEqual(f.failures, []) })
+  assert.deepEqual(await adapter.settingsModels(), [{ id: 'fallback-model', name: 'Fallback Model' }])
+  assert.equal(adapter.catalogSource, 'cli')
   signedIn = true
-  assert.deepEqual(await catalog.get(true), expectedCatalog)
-  assert.equal(catalog.source, 'acp')
+  adapter.refreshCatalog()
+  assert.deepEqual(await adapter.settingsModels(), expectedCatalog)
+  assert.equal(adapter.catalogSource, 'acp')
   assert.deepEqual(f.launches.map(({ argv }) => argv), [['agy', 'acp'], ['agy', 'models'], ['agy', 'acp']])
   assert.ok(f.processes.every(proc => proc.exited && prompt(proc).length === 0))
 })
