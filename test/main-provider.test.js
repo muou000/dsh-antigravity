@@ -800,6 +800,35 @@ for (const oversize of ['result', 'additional context']) test(`rejects oversized
   assert.equal(endpoint.length, 1, 'no replacement worker for an input that already exceeds the budget')
 })
 
+test('an ACP timeout during DSH tool execution replays the recorded result once', { timeout: 5000 }, async t => {
+  const expire = Promise.withResolvers()
+  const prompts = []
+  let endpoint, pendingCall
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    async onPrompt({ prompt }) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      if (prompts.length > 1) return
+      pendingCall = mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 1 } }).catch(() => undefined)
+      await expire.promise
+      throw new Error('ACP timed out while waiting for the tool')
+    },
+  })
+  const options = { ...reuseOptions, tools: [marker] }
+  const assistant = settledAssistant(await turn(adapter, { ...options, messages: [firstUser] }))
+  const call = assistant.content.find(block => block.type === 'tool-call')
+  expire.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  const result = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'Durable result.' }] }
+  const reply = await turn(adapter, { ...options, messages: [firstUser, assistant, result] })
+  assert.equal(reply.at(-1).reason.kind, 'stop')
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[1], /Durable result\./)
+  assert.equal(await pendingCall, undefined, 'the expired bridge did not receive a late response')
+})
+
 test('reuse sends only new user messages and re-arms the same MCP bridge until actual tool handoff', { timeout: 10000 }, async t => {
   const endpoints = []
   const prompts = []

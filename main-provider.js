@@ -37,32 +37,19 @@ const SHUTDOWN_GRACE_MS = 5_000
 const CLOSE_TIMEOUT_MS = 10_000
 
 class AsyncQueue {
-  constructor() {
-    this.items = []
-    this.waiters = []
-    this.closed = false
-  }
+  items = []
 
   push(item) {
-    if (this.closed) return
-    const waiter = this.waiters.shift()
-    if (waiter) waiter.resolve(item)
-    else this.items.push(item)
+    if (!this.waiter) return this.items.push(item)
+    const resolve = this.waiter
+    this.waiter = undefined
+    resolve(item)
   }
 
   shift() {
     if (this.items.length > 0) return Promise.resolve(this.items.shift())
-    if (this.closed) return Promise.resolve({ kind: 'closed' })
-    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }))
-  }
-
-  close(error) {
-    if (this.closed) return
-    this.closed = true
-    for (const waiter of this.waiters.splice(0)) {
-      if (error) waiter.reject(error)
-      else waiter.resolve({ kind: 'closed' })
-    }
+    // A retained prompt has only one active stream consuming updates at a time.
+    return new Promise(resolve => { this.waiter = resolve })
   }
 }
 
@@ -180,7 +167,7 @@ async function resolveMcpHandoff(pending, options, attachments, readImage) {
   }
   options.signal?.throwIfAborted()
   checkPromptSize(content, options)
-  if (!pending.bridge.respond({ content, ...(messages.some(message => message.isError === true) ? { isError: true } : {}) })) {
+  if (pending.settled || !pending.bridge.respond({ content, ...(messages.some(message => message.isError === true) ? { isError: true } : {}) })) {
     throw new LlmError('The pending Antigravity MCP call is no longer available.', 'TOOL_HANDOFF_EXPIRED')
   }
   pending.calls = undefined
@@ -521,22 +508,56 @@ function watchIdle(resource) {
   }
 }
 
+function startPrompt(resource, prompt, updates, pool, key) {
+  const { client, sessionId, bridge } = resource
+  const pending = { updates, bridge }
+  resource.pendingPrompt = pending
+  const settle = item => {
+    pending.settled = true
+    bridge?.disarm()
+    // An upstream timeout while DSH runs tools invalidates the waiting MCP
+    // request. The next step must replay the committed results, not this error.
+    if (pending.calls) {
+      resource.dirty = true
+      pool.release(key, false, resource)
+    }
+    updates.push(item)
+    return item.result
+  }
+  pending.promptPromise = client.request('session/prompt', { sessionId, prompt }).then(
+    result => settle({ kind: 'response', result }),
+    error => settle({ kind: 'error', error }),
+  )
+  return pending
+}
+
+function parkHandoff(resource, signal, pool, key) {
+  const pending = resource.pendingPrompt
+  resource.bridge.disarm()
+  watchIdle(resource)
+  if (!signal) return
+  const abort = () => {
+    resource.controller.abort()
+    pool.release(key, false, resource)
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  pending.detach = () => signal.removeEventListener('abort', abort)
+}
+
 async function closeConversation(resource) {
   const { client, sessionId, closeSupported, bridge } = resource
   const pendingPrompt = resource.pendingPrompt
   let clean = false
   if (pendingPrompt) {
-    pendingPrompt.signal?.removeEventListener('abort', pendingPrompt.abortListener)
-    if (!pendingPrompt.cancelSent) {
-      try { client?.notify('session/cancel', { sessionId }) } catch {}
-    }
+    pendingPrompt.detach?.()
+    if (!pendingPrompt.settled) resource.controller.abort()
   }
   if (bridge) {
     bridge.disarm()
     await bridge.close()
   }
   if (pendingPrompt) {
-    await settleToolPrompt(pendingPrompt.promptPromise, undefined, SHUTDOWN_GRACE_MS)
+    await pendingPrompt.promptPromise
     resource.pendingPrompt = undefined
   }
   if (client) {
@@ -790,6 +811,7 @@ class AntigravityAdapter extends LlmAdapter {
       const resource = call.resource
       const retainHandoff = Boolean(key && call.retain && !description)
       pendingPrompt = call.start ? resource.pendingPrompt : undefined
+      pendingPrompt?.detach?.()
       updates = pendingPrompt?.updates ?? new AsyncQueue()
       const readUsage = createUsageReader()
       let usageUpdateSeen = false
@@ -857,29 +879,6 @@ class AntigravityAdapter extends LlmAdapter {
       }
       const { client, sessionId, bridge, supportsImages, selectedModel } = resource
       client.onUpdate = onUpdate
-      const startPrompt = prompt => {
-        const promptUpdates = updates
-        const state = { updates: promptUpdates, bridge, sessionId, signal: options.signal, calls: undefined }
-        resource.pendingPrompt = state
-        state.promptPromise = client.request('session/prompt', { sessionId, prompt }).then(result => {
-          bridge?.disarm()
-          promptUpdates.push({ kind: 'response', result })
-          return result
-        }).catch(error => {
-          promptUpdates.push({ kind: 'error', error })
-        })
-        state.abortListener = () => {
-          if (resource.pendingPrompt !== state) return
-          resource.dirty = true
-          resource.controller.abort()
-          bridge?.disarm()
-          void bridge?.close()
-          promptUpdates.push({ kind: 'abort' })
-          if (key) this.conversations.release(key, false, resource)
-        }
-        options.signal?.addEventListener('abort', state.abortListener, { once: true })
-        return state
-      }
       resource.controller.signal.throwIfAborted()
       // A pending prompt is still waiting for its MCP result. Its next DSH
       // model step resolves that request instead of submitting duplicate history.
@@ -952,7 +951,7 @@ class AntigravityAdapter extends LlmAdapter {
         options.signal?.throwIfAborted()
       } else {
         inPrompt = true
-        pendingPrompt = startPrompt(promptBlocks)
+        pendingPrompt = startPrompt(resource, promptBlocks, updates, this.conversations, key)
       }
 
       const imageOutput = createImageOutput(this.attachments, options.signal)
@@ -992,19 +991,16 @@ class AntigravityAdapter extends LlmAdapter {
           resource.pendingToolNames?.clear()
           if (!retainHandoff) {
             client.onPermission = undefined
-            pendingPrompt.cancelSent = true
             try { client.notify('session/cancel', { sessionId }) } catch {}
             bridge.disarm()
             void bridge.close()
             response = await settleToolPrompt(pendingPrompt.promptPromise, options.signal)
-            pendingPrompt.signal?.removeEventListener('abort', pendingPrompt.abortListener)
             if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
             pendingPrompt = undefined
           }
           break
         }
         if (item.kind === 'error') throw item.error
-        if (item.kind === 'closed') throw new Error('Antigravity ACP update stream closed before prompt completion')
         if (item.kind === 'response') {
           response = item.result
           break
@@ -1037,7 +1033,6 @@ class AntigravityAdapter extends LlmAdapter {
       if (!toolCalls) {
         if (resource.pendingToolNames?.size) resource.dirty = true
         bridge?.disarm()
-        pendingPrompt?.signal?.removeEventListener('abort', pendingPrompt.abortListener)
         if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
         watchIdle(resource)
       }
@@ -1069,7 +1064,8 @@ class AntigravityAdapter extends LlmAdapter {
           code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',
         } } }
       } else {
-        if (retainHandoff && call.retain && !resource.dirty && !imageCount && finish.kind === 'tool-calls' && resource.pendingPrompt?.calls) {
+        if (retainHandoff && call.retain && !resource.dirty && !imageCount && finish.kind === 'tool-calls' && pendingPrompt?.calls && !pendingPrompt.settled) {
+          parkHandoff(resource, options.signal, this.conversations, key)
           cursor = checkpoint(options.messages, answer, 'handoff')
         } else if (call.retain && !resource.dirty && !imageCount && !toolCalls && response?.stopReason === 'end_turn' && finish.kind === 'stop') {
           cursor = checkpoint(options.messages, answer)
