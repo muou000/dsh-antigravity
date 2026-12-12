@@ -124,7 +124,7 @@ export async function openToolBridge(tools, onCalls) {
         }
         const batch = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
         accepted = true
-        pendingCall = { id, res, calls: batch, toolName: params.name }
+        pendingCall = { id, res }
         try {
           await activeHandoff(batch, params.name)
         } catch {

@@ -776,13 +776,14 @@ function settledAssistant(chunks, id = 'a1') {
   return { id, role: 'assistant', source, content: chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block) }
 }
 
-test('rejects an oversized same-session MCP result handoff before responding to ACP', { timeout: 10000 }, async t => {
+for (const oversize of ['result', 'additional context']) test(`rejects oversized MCP handoff ${oversize} before responding to ACP`, { timeout: 10000 }, async t => {
   const endpoint = []
+  let responded = false
   const adapter = registerFixture(t, {
     async onSessionNew({ mcpServers }) { if (mcpServers[0]) { endpoint.push(mcpServers[0]); await discoverTools(mcpServers[0]) } },
     async onPrompt({ sessionId }, peer) {
-      const result = mcpPost(endpoint[0], 'tools/call', { name: marker.name, arguments: { position: 1 } })
-      await result
+      await mcpPost(endpoint[0], 'tools/call', { name: marker.name, arguments: { position: 1 } })
+      responded = true
       peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } })
       return { stopReason: 'end_turn' }
     },
@@ -790,8 +791,13 @@ test('rejects an oversized same-session MCP result handoff before responding to 
   const first = await turn(adapter, { ...reuseOptions, tools: [marker], messages: [firstUser] })
   const assistant = settledAssistant(first)
   const call = assistant.content.find(block => block.type === 'tool-call')
-  const huge = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'x'.repeat(180_001) }] }
-  await assert.rejects(turn(adapter, { ...reuseOptions, tools: [marker], messages: [firstUser, assistant, huge] }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+  const huge = '汉'.repeat(60_001)
+  const result = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: oversize === 'result' ? huge : 'ok' }] }
+  const messages = [firstUser, assistant, result]
+  if (oversize !== 'result') messages.push({ role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: huge }] })
+  await assert.rejects(turn(adapter, { ...reuseOptions, tools: [marker], messages }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+  assert.equal(responded, false)
+  assert.equal(endpoint.length, 1, 'no replacement worker for an input that already exceeds the budget')
 })
 
 test('reuse sends only new user messages and re-arms the same MCP bridge until actual tool handoff', { timeout: 10000 }, async t => {

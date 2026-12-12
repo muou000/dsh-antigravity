@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
 import { imageRequest } from './image-request.js'
-import { checkPromptSize, promptBytes, TEXT_BUDGET } from './prompt-budget.js'
+import { checkPromptSize, promptBytes, REPLAY_TOO_LARGE } from './prompt-budget.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
@@ -167,38 +167,29 @@ async function mcpContentForToolResult(message, attachments, readImage, signal) 
 
 async function resolveMcpHandoff(pending, options, attachments, readImage) {
   const start = pending.start
-  const assistant = options.messages?.[start - 1]
-  const toolBlocks = assistant?.role === 'assistant'
-    ? assistant.content.filter(block => block.type === 'tool-call') : []
+  // continuationStart already verified the assistant, one result per ID and
+  // the trailing context. Results may have arrived out of call order.
+  const toolBlocks = options.messages[start - 1].content.filter(block => block.type === 'tool-call')
   const sameCalls = toolBlocks.length === pending.calls.length && toolBlocks.every((block, index) =>
     block.name === pending.calls[index].name && block.arguments === pending.calls[index].arguments)
   if (!sameCalls) throw new LlmError('The DSH tool handoff no longer matches the pending Antigravity MCP call.', 'TOOL_HANDOFF_MISMATCH')
 
-  const results = new Map(options.messages.slice(start).filter(message => message.role === 'tool')
+  const contextStart = start + toolBlocks.length
+  const results = new Map(options.messages.slice(start, contextStart)
     .map(message => [message.toolCallId, message]))
   const messages = toolBlocks.map(block => results.get(block.id))
-  if (messages.some(message => !message) || new Set(toolBlocks.map(block => block.id)).size !== toolBlocks.length) {
-    throw new LlmError('The DSH tool results are incomplete for the pending Antigravity MCP call.', 'TOOL_HANDOFF_MISMATCH')
-  }
-  const toolMessages = options.messages.slice(start).filter(message => message.role === 'tool')
-  if (toolMessages.length !== messages.length || new Set(toolMessages.map(message => message.toolCallId)).size !== toolMessages.length) {
-    throw new LlmError('The DSH tool results contain duplicate or unexpected call IDs.', 'TOOL_HANDOFF_MISMATCH')
-  }
 
   const content = []
   for (let i = 0; i < messages.length; i++) {
     if (messages.length > 1) content.push({ type: 'text', text: `Result from ${toolBlocks[i].name}:` })
     content.push(...await mcpContentForToolResult(messages[i], attachments, readImage, options.signal))
   }
-  const lastResult = Math.max(...messages.map(message => options.messages.indexOf(message)))
-  const handoffText = content.map(block => block.type === 'text' ? block.text : '').join('\n')
-  if (Buffer.byteLength(handoffText, 'utf8') > TEXT_BUDGET) {
-    throw new LlmError(`Antigravity tool result handoff exceeds its safe replay budget (${Buffer.byteLength(handoffText, 'utf8')} / ${TEXT_BUDGET} UTF-8 bytes).`, 'ANTIGRAVITY_REPLAY_TOO_LARGE')
-  }
-  for (const message of options.messages.slice(lastResult + 1).filter(message => message.role === 'user')) {
+  for (const message of options.messages.slice(contextStart)) {
     content.push({ type: 'text', text: `Additional DSH context (${String(message.source?.kind ?? 'context')}):` })
     content.push(...await mcpContentForToolResult(message, attachments, readImage, options.signal))
   }
+  options.signal?.throwIfAborted()
+  checkPromptSize(content, options)
   if (!pending.bridge.respond({ content, ...(messages.some(message => message.isError === true) ? { isError: true } : {}) })) {
     throw new LlmError('The pending Antigravity MCP call is no longer available.', 'TOOL_HANDOFF_EXPIRED')
   }
@@ -1149,11 +1140,9 @@ class AntigravityAdapter extends LlmAdapter {
       if (bridge) {
         // agy 1.5.x qualifies MCP tool names in ACP permission requests. This
         // grant allows contact with our endpoint; DSH authorizes execution.
-        const names = new Set(options.tools.map(tool => `mcp_${bridge.server.name}_${tool.name}`))
-        names.add(`mcp_${bridge.server.name}_${bridge.batchName}`)
         client.permissionHandler = params => {
           if (cancelled || options.signal?.aborted || params?.sessionId !== sessionId ||
-              !names.has(params.toolCall?.name) || !Array.isArray(params.options)) return
+              !bridge.ownsToolName(params.toolCall?.name) || !Array.isArray(params.options)) return
           const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
           if (once) return { outcome: 'selected', optionId: once.optionId }
         }
@@ -1177,8 +1166,9 @@ class AntigravityAdapter extends LlmAdapter {
             this.attachments,
             ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
           )
-        } catch {
+        } catch (error) {
           resource.dirty = true
+          if (error?.code === REPLAY_TOO_LARGE || options.signal?.aborted) throw error
           await closeConversation(resource)
           yield* this.stream(options, catalog)
           return
