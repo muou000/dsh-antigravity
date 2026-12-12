@@ -2,7 +2,7 @@ import z from '@deepseek-ai/schemastery'
 import { createAgyStatus } from './agy-status.js'
 import { createLoginManager } from './login-manager.js'
 import { registerAntigravityRemote } from './remote.js'
-import { createAntigravityAgent } from './antigravity-agent.js'
+import { createAntigravityAgent, subagentEnabled } from './antigravity-agent.js'
 import { createMainAdapter, measurePrompt } from './main-provider.js'
 import { registerNativeCompaction } from './native-compaction.js'
 
@@ -23,12 +23,6 @@ export const Config = z.object({
     disabledModels: '在 Antigravity 对话和子代理任务中停用的模型 ID。',
   },
 })
-
-function subagentEnabled(config) {
-  const setting = config.subagentEnabled
-  const value = typeof setting?.get === 'function' ? setting.get() : setting
-  return value !== false
-}
 
 export function apply(ctx, config) {
   const lifetime = new AbortController()

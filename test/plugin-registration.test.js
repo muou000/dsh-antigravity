@@ -437,6 +437,34 @@ test('long mixed Chinese and English text preserves block order and image and fi
 
 const pngData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOmcAAAAASUVORK5CYII='
 
+test('invalid explicit image commands never fall through to ordinary delegation', async t => {
+  const f = mounted(t)
+  await assert.rejects(f.start('/image'), { code: 'INVALID_IMAGE_PROMPT' })
+  await assert.rejects(f.start([text('生图：白底红圆'), { type: 'image' }]), { code: 'INVALID_IMAGE_PROMPT' })
+  assert.equal(f.agy.runs.length, 0)
+})
+
+test('image delegation budgets the full instruction before launch and removes scratch on setup failure', async t => {
+  const prefix = 'Generate one image using your image generation tool. The client displays the result.\n\n'
+  const description = '圆'.repeat(1_000) + 'x'.repeat(TEXT_BUDGET - promptBytes([text(prefix)]) - 3_000)
+  const f = mounted(t, {
+    onSessionNew(proc, { cwd }) {
+      if (!proc.options.argv.includes('--sandbox')) return
+      assert.ok(proc.options.argv.includes('image-generator'))
+      assert.equal(cwd, proc.options.cwd)
+      assert.notEqual(cwd, workspace)
+      assert.ok(existsSync(cwd))
+      return authError
+    },
+  })
+  await assert.rejects(f.start(`/image ${description}x`), { code: 'TASK_TOO_LARGE' })
+  assert.equal(f.agy.runs.length, 0)
+  await assert.rejects(f.start(`/image ${description}`), { code: 'AUTH' })
+  const [proc] = f.agy.runs
+  assert.equal(proc.exited, true)
+  assert.equal(existsSync(proc.options.cwd), false)
+})
+
 for (const kind of ['image', 'resource']) test(`ACP inline ${kind} becomes a durable image reference in output order`, async t => {
   const data = Buffer.from(pngData, 'base64')
   const attachment = {
@@ -448,7 +476,7 @@ for (const kind of ['image', 'resource']) test(`ACP inline ${kind} becomes a dur
     : { type: 'resource', resource: { mimeType: 'image/png', blob: pngData } }
   const f = mounted(t, {
     supportsImages: false,
-    attachments: { async saveImage({ data, mediaType }) {
+    attachments: { imageLimits: { maxMessageImageBytes: data.length }, async saveImage({ data, mediaType }) {
       assert.equal(mediaType, 'image/png')
       saved.set(attachment.attachmentId, Buffer.from(data))
       return attachment
@@ -462,6 +490,50 @@ for (const kind of ['image', 'resource']) test(`ACP inline ${kind} becomes a dur
   assert.equal(saved.size, 1)
   assert.deepEqual(saved.get(result.output[1].attachment.attachmentId), data)
   assert.ok(!JSON.stringify(result).includes(pngData))
+})
+
+test('updates after prompt completion cannot change output during an attachment save', async t => {
+  let peer
+  const attachment = { attachmentId: 'saved' }
+  const f = mounted(t, {
+    onPrompt(_proc, _request, remote) {
+      peer = remote
+      peer.content({ type: 'image', mimeType: 'image/png', data: pngData })
+      peer.content(text('final'))
+    },
+    attachments: { async saveImage() {
+      peer.content(text('late'))
+      await nextTick()
+      return attachment
+    } },
+  })
+  assert.deepEqual(await f.run('Return the illustration.'), {
+    stopReason: 'completed', output: [{ type: 'image', attachment }, text('final')],
+  })
+})
+
+test('dispose and drain wait for an in-flight attachment save without publishing its result', { timeout: 5000 }, async t => {
+  const saving = Promise.withResolvers()
+  const saved = Promise.withResolvers()
+  const f = mounted(t, {
+    onPrompt(_proc, _request, peer) { peer.content({ type: 'image', mimeType: 'image/png', data: pngData }) },
+    attachments: { saveImage() { saving.resolve(); return saved.promise } },
+  })
+  const handle = await f.start('Return the illustration.')
+  await saving.promise
+  let disposed = false, drained = false
+  const disposing = handle.dispose().then(() => { disposed = true })
+  const draining = f.agent.drain().then(() => { drained = true })
+  try {
+    await f.agy.runs[0].done
+    await nextTick()
+    assert.equal(disposed, false)
+    assert.equal(drained, false)
+  } finally {
+    saved.resolve({ attachmentId: 'cancelled' })
+    await Promise.all([disposing, draining])
+  }
+  assert.deepEqual(await handle.result, { stopReason: 'aborted', output: [] })
 })
 
 test('session auth failure returns a sanitized sign-in error without prompting or auto-authentication', async t => {

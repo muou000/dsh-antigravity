@@ -9,6 +9,7 @@ import { imageRequest } from './image-request.js'
 import { createImageOutput } from './image-output.js'
 import { createNativeImages } from './native-images.js'
 import { findModelOption, optionValues } from './model-catalog.js'
+import { TEXT_BUDGET, promptBytes } from './prompt-budget.js'
 
 const ACP_CLIENT_INFO = { name: 'dsh-antigravity', version: manifest.version }
 const SETUP_MS = 30_000
@@ -29,16 +30,15 @@ function publicError(code, message) {
   return Object.assign(new Error(message), { code })
 }
 
-async function newSession(client, cwd, signal, onOpen) {
+async function newSession(client, cwd, signal) {
   try {
     const session = await client.request('session/new', { cwd, mcpServers: [] }, { signal, timeoutMs: SETUP_MS })
     if (typeof session?.sessionId !== 'string' || !session.sessionId) throw new Error('Missing ACP session id')
-    onOpen?.(session.sessionId)
     return session
   } catch (error) {
     signal.throwIfAborted()
     if (isAuthError(error)) {
-      throw publicError('AUTH', 'Antigravity requires sign-in in Settings → Built-in plugins → Antigravity.')
+      throw publicError('AUTH', 'Antigravity requires sign-in in Settings → Antigravity.')
     }
     throw publicError('ACP_SESSION_FAILED', 'Could not open an Antigravity ACP session. Check the CLI and sign-in status.')
   }
@@ -109,12 +109,15 @@ const stopReasons = new Map([
 ])
 
 function imagePrompt(blocks) {
-  if (blocks.some(block => block.type !== 'text')) return undefined
-  return imageRequest({ messages: [{ role: 'user', content: blocks }] })
+  const description = imageRequest({ messages: [{ role: 'user', content: blocks }] })
+  if (!description) return
+  const prompt = [{ type: 'text', text: `Generate one image using your image generation tool. The client displays the result.\n\n${description}` }]
+  if (promptBytes(prompt) > TEXT_BUDGET) throw publicError('TASK_TOO_LARGE', 'The Antigravity image description is too large. Send a shorter description.')
+  return prompt
 }
 
-function subagentEnabled(config) {
-  const setting = config.subagentEnabled
+export function subagentEnabled(config) {
+  const setting = config?.subagentEnabled
   const value = typeof setting?.get === 'function' ? setting.get() : setting
   return value !== false
 }
@@ -134,11 +137,10 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
       const signal = AbortSignal.any([request.signal, lifetime, controller.signal])
       signal.throwIfAborted()
       if (!subagentEnabled(config)) {
-        throw publicError('DISABLED', 'Antigravity subagent is disabled in Settings → Built-in plugins → Antigravity.')
+        throw publicError('DISABLED', 'Antigravity subagent is disabled in Settings → Antigravity.')
       }
-      const finished = Promise.withResolvers()
-      active.add(finished.promise)
-      let client, initialized, sessionId, scratch, nativeImages, closing
+      const imageTask = imagePrompt(request.prompt)
+      let client, initialized, sessionId, scratch, nativeImages
       let textSize = 0
       let imageSize = 0
       let outputTruncated = false
@@ -160,7 +162,7 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
         } else {
           const encoded = content.type === 'image' ? content.data : content.resource?.blob
           if (typeof encoded !== 'string') return
-          const bytes = Math.ceil(encoded.length * 3 / 4)
+          const bytes = Buffer.byteLength(encoded, 'base64')
           if (imageSize + bytes > imageLimit) {
             outputTruncated = true
             return
@@ -180,43 +182,48 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
           record(content)
         }
       }
-      const cleanup = () => closing ??= (async () => {
+      const finished = Promise.withResolvers()
+      active.add(finished.promise)
+      const cleanup = async () => {
         try { await closeSession(client, initialized, sessionId) } finally {
           try { if (scratch) await rm(scratch, { force: true, recursive: true }) } finally {
             active.delete(finished.promise)
             finished.resolve()
           }
         }
-      })()
+      }
       try {
-        const description = imagePrompt(request.prompt)
         const args = ['--sandbox']
-        if (description) {
+        if (imageTask) {
           scratch = await mkdtemp(join(tmpdir(), 'dsh-agy-image-'))
           args.push('--agent', 'image-generator', '--include-default-customizations=false')
         }
         const cwd = scratch ?? request.cwd
-        const opened = await startAcpClient(subprocess, { cwd, signal, args, onUpdate, clientInfo: ACP_CLIENT_INFO, timeoutMs: SETUP_MS,
-          onPermission: params => !signal.aborted ? nativeImages?.permission(params) : undefined,
-        })
+        const opened = await startAcpClient(subprocess, { cwd, signal, args, clientInfo: ACP_CLIENT_INFO, timeoutMs: SETUP_MS })
         client = opened.client
         initialized = opened.initialized
-        const session = await newSession(client, cwd, signal, id => { sessionId = id })
+        const session = await newSession(client, cwd, signal)
+        sessionId = session.sessionId
         await selectModel(client, session, config, signal)
-        const prompt = description
-          ? [{ type: 'text', text: `Generate one image using your image generation tool. The client displays the result.\n\n${description}` }]
-          : await taskContent(request.prompt, initialized, attachments, signal)
-        if (description) nativeImages = await createNativeImages({ sessionId, signal, maxBytes: attachments?.imageLimits?.maxImageBytes })
+        const prompt = imageTask ?? await taskContent(request.prompt, initialized, attachments, signal)
+        if (imageTask) nativeImages = await createNativeImages({ sessionId, signal, maxBytes: attachments?.imageLimits?.maxImageBytes })
+        const id = randomUUID()
         const result = (async () => {
           let stopReason = 'error'
           let diagnostic
           try {
+            client.onUpdate = onUpdate
+            client.onPermission = nativeImages?.permission
             const response = await client.request('session/prompt', { sessionId, prompt }, { signal, timeoutMs: PROMPT_MS })
             stopReason = stopReasons.get(response?.stopReason) ?? 'error'
             if (stopReason === 'error') diagnostic = 'Antigravity stopped before completing the task.'
           } catch {
             if (signal.aborted) return { output: [], stopReason: 'aborted' }
             diagnostic = 'The Antigravity ACP request failed or timed out. Check the connection before trying again.'
+          } finally {
+            // Freeze the completed prompt before any asynchronous attachment saves.
+            client.onUpdate = undefined
+            client.onPermission = undefined
           }
           if (signal.aborted) return { output: [], stopReason: 'aborted' }
           const blocks = []
@@ -236,15 +243,15 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
             diagnostic = 'Could not save a returned Antigravity attachment.'
           }
           if (outputTruncated) blocks.push({ type: 'text', text: '[Antigravity output truncated by DSH.]' })
-          if (stopReason === 'completed' && (description ? !blocks.some(block => block.type === 'image') : !blocks.length)) {
+          if (stopReason === 'completed' && (imageTask ? !blocks.some(block => block.type === 'image') : !blocks.length)) {
             stopReason = 'error'
-            diagnostic = description ? 'Antigravity returned no image.' : 'Antigravity returned no answer.'
+            diagnostic = imageTask ? 'Antigravity returned no image.' : 'Antigravity returned no answer.'
           }
           return { output: blocks, stopReason, ...(diagnostic && { diagnostic }) }
         })().finally(cleanup)
         return {
-          id: randomUUID(), result,
-          async dispose() { controller.abort(); await cleanup() },
+          id, result,
+          async dispose() { controller.abort(); await result },
         }
       } catch (error) {
         await cleanup()
