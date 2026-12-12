@@ -76,6 +76,19 @@ test('initializes without claiming optional abilities and matches concurrent RPC
   assert.deepEqual(updates, [params])
 })
 
+test('ignores blank CRLF lines and excludes split delimiters from the frame budget', async t => {
+  const runner = fixture()
+  const maxFrameBytes = 256
+  const { client } = await startAcpClient(runner.subprocess, { cwd, maxFrameBytes })
+  t.after(() => client.close())
+  const req = client.request('session/new', { cwd })
+  const result = { sessionId: 'new' }
+  const frame = JSON.stringify({ jsonrpc: '2.0', id: runner.messages.at(-1).id, result })
+  runner.stdout.write(`\r\n${frame.padEnd(maxFrameBytes)}\r`)
+  setImmediate(() => runner.stdout.write('\n'))
+  assert.deepEqual(await req, result)
+})
+
 test('denies ACP permissions by default and only returns an option from the request', async t => {
   const runner = fixture()
   const { client } = await startAcpClient(runner.subprocess, { cwd })
@@ -138,6 +151,10 @@ test('reports protocol mismatch and sanitizes failed initialization without leak
   for (const [payload, code] of [
     [{ result: { protocolVersion: 2 } }, 'ACP_PROTOCOL_MISMATCH'],
     [{ error: { code: -32000, message: 'Authentication required (SENSITIVE_MARKER)' } }, 'ACP_AUTH_REQUIRED'],
+    [{ error: { code: -32000, message: 'Timeout (SENSITIVE_MARKER)' } }, 'ACP_AUTH_REQUIRED'],
+    [{ error: { code: -32603, message: 'Authentication required after timeout (SENSITIVE_MARKER)' } }, 'ACP_AUTH_REQUIRED'],
+    [{ error: { code: -32603, message: 'Server timed out (SENSITIVE_MARKER)' } }, 'ACP_TIMEOUT'],
+    [{ error: { code: -32603, message: 'Timeout (SENSITIVE_MARKER)' } }, 'ACP_TIMEOUT'],
     [{ error: { code: -32603, data: 'SENSITIVE_MARKER', message: 'SENSITIVE_MARKER' } }, 'ACP_RPC_FAILED'],
   ]) {
     const runner = fixture((message, respond) => { respond({ id: message.id, ...payload }); return true })

@@ -1,7 +1,7 @@
 import { resolve as resolvePath, isAbsolute, basename, dirname, extname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Buffer } from 'node:buffer'
-import { createInterface } from 'node:readline'
+import { startAcpClient } from './acp-client.js'
 import { agyProcessCwd } from './agy-cwd.js'
 import { createHash, randomUUID } from 'node:crypto'
 import manifest from './package.json' with { type: 'json' }
@@ -27,24 +27,14 @@ import {
   resolveDefaultAlias,
 } from './model-catalog.js'
 
-const PLUGIN_VERSION = manifest.version
+const clientInfo = { name: 'dsh-antigravity', version: manifest.version }
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
-const ACP_PROTOCOL_VERSION = 1
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
 const MAX_DIAGNOSTIC_CHARS = 2048
 const REQUEST_TIMEOUT_MS = 180_000
 const SHUTDOWN_GRACE_MS = 5_000
 const CLOSE_TIMEOUT_MS = 10_000
-
-class AcpRpcError extends Error {
-  constructor(message, code, data) {
-    super(message)
-    this.name = 'AcpRpcError'
-    this.rpcCode = code
-    this.data = data
-  }
-}
 
 class AsyncQueue {
   constructor() {
@@ -274,168 +264,6 @@ async function promptContent(options, attachments, supportsImages, imageTarget, 
   return content
 }
 
-class AcpClient {
-  constructor(handle, timeoutMs) {
-    this.handle = handle
-    this.timeoutMs = timeoutMs
-    this.nextId = 1
-    this.pending = new Map()
-    this.closed = false
-    this.disconnected = false
-    this.updateHandler = undefined
-    this.stderrTail = ''
-    this.lines = undefined
-    this.start()
-  }
-
-  start() {
-    if (!this.handle.stdout) throw new Error('agy acp did not provide stdout')
-    this.lines = createInterface({ input: this.handle.stdout, crlfDelay: Infinity })
-    void this.readLoop()
-    void this.observeProcess()
-    if (this.handle.stderr) void this.drainStderr()
-  }
-
-  async drainStderr() {
-    try {
-      for await (const chunk of this.handle.stderr) {
-        this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-MAX_DIAGNOSTIC_CHARS)
-      }
-    } catch {}
-  }
-
-  async observeProcess() {
-    try {
-      const outcome = await this.handle.done
-      if (!this.closed && outcome.exitCode !== 0) {
-        const detail = this.stderrTail.trim()
-        this.failAll(new Error(`agy acp exited with code ${String(outcome.exitCode)}${detail ? `: ${detail}` : ''}`))
-      }
-    } catch (error) {
-      if (!this.closed) this.failAll(error)
-    }
-  }
-
-  async readLoop() {
-    try {
-      for await (const line of this.lines) {
-        const trimmed = String(line).trim()
-        if (trimmed.length === 0) continue
-        let message
-        try { message = JSON.parse(trimmed) } catch { continue }
-        if (message && Object.prototype.hasOwnProperty.call(message, 'id') &&
-          (Object.prototype.hasOwnProperty.call(message, 'result') || Object.prototype.hasOwnProperty.call(message, 'error'))) {
-          const pending = this.pending.get(message.id)
-          if (!pending) continue
-          this.pending.delete(message.id)
-          clearTimeout(pending.timer)
-          if (message.error) pending.reject(new AcpRpcError(
-            String(message.error.message ?? 'ACP request failed'),
-            message.error.code,
-            message.error.data,
-          ))
-          else pending.resolve(message.result)
-          continue
-        }
-        if (message?.method === 'session/update') {
-          this.updateHandler?.(message.params)
-          continue
-        }
-        if (message?.method === 'session/request_permission' && Object.hasOwn(message, 'id')) {
-          this.sendResponse(message.id, { outcome: this.permissionHandler?.(message.params) ?? { outcome: 'cancelled' } })
-          continue
-        }
-        if (message && Object.prototype.hasOwnProperty.call(message, 'id') && message.method) {
-          this.sendResponse(message.id, undefined, {
-            code: -32601,
-            message: `DSH Antigravity does not implement ACP client method ${String(message.method)}`,
-          })
-        }
-      }
-    } catch (error) {
-      if (!this.closed) this.failAll(error)
-    } finally {
-      if (!this.closed) this.failAll(new Error('agy acp closed its output stream'))
-    }
-  }
-
-  failAll(error) {
-    this.disconnected = true
-    for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer)
-      pending.reject(error)
-      this.pending.delete(id)
-    }
-  }
-
-  send(message) {
-    if (this.closed || !this.handle.stdin) throw new Error('agy acp is closed')
-    this.handle.stdin.write(`${JSON.stringify(message)}\n`)
-  }
-
-  sendResponse(id, result, error) {
-    if (this.closed || !this.handle.stdin) return
-    const message = { jsonrpc: '2.0', id }
-    if (error) message.error = error
-    else message.result = result
-    try { this.send(message) } catch {}
-  }
-
-  request(method, params, timeoutMs = this.timeoutMs) {
-    if (this.closed || this.disconnected) return Promise.reject(new Error('agy acp is closed'))
-    const id = this.nextId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`ACP request timed out: ${method}`))
-      }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timer })
-      try {
-        this.send({ jsonrpc: '2.0', id, method, params })
-      } catch (error) {
-        clearTimeout(timer)
-        this.pending.delete(id)
-        reject(error)
-      }
-    })
-  }
-
-  notify(method, params) {
-    if (this.closed) return
-    this.send({ jsonrpc: '2.0', method, params })
-  }
-
-  async stop(graceMs) {
-    if (this.closed) return
-    this.closed = true
-    this.failAll(new Error('agy acp closed'))
-    try { this.lines?.close() } catch {}
-    try { this.handle.stdin?.end() } catch {}
-    let timer
-    const done = this.handle.done.then(() => true, () => true)
-    const expired = new Promise(resolve => { timer = setTimeout(resolve, graceMs, false) })
-    try {
-      if (await Promise.race([done, expired])) return
-    } finally {
-      clearTimeout(timer)
-    }
-    try { this.handle.terminate() } catch {}
-    try { await this.handle.waitForExit() } catch {}
-  }
-}
-
-async function spawnAcp(subprocess, cwd, signal, args = []) {
-  const executable = await subprocess.resolveExecutable('agy', undefined, signal)
-  const handle = subprocess.spawn({
-    argv: [executable, 'acp', ...args],
-    cwd: agyProcessCwd(cwd),
-    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
-    graceMs: SHUTDOWN_GRACE_MS,
-    signal,
-  })
-  return { handle, client: new AcpClient(handle, REQUEST_TIMEOUT_MS) }
-}
-
 async function runModels(subprocess, cwd) {
   const executable = await subprocess.resolveExecutable('agy')
   const handle = subprocess.spawn({
@@ -505,9 +333,10 @@ async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
   let closeSupported = false
   let updatedConfigOptions
   try {
-    const spawned = await spawnAcp(subprocess, cwd)
+    const spawned = await startAcpClient(subprocess, { cwd, clientInfo })
     client = spawned.client
-    client.updateHandler = params => {
+    const { initialized } = spawned
+    client.onUpdate = params => {
       if (sessionId && params?.sessionId !== sessionId) return
       const update = params?.update
       if (update?.sessionUpdate !== 'config_option_update') return
@@ -515,32 +344,9 @@ async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
       if (Array.isArray(options)) updatedConfigOptions = options
     }
 
-    const initialized = await client.request('initialize', {
-      protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        auth: { terminal: false },
-      },
-      clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
-    })
-    if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
-      throw new LlmError(
-        `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
-        'INVALID_RESPONSE',
-      )
-    }
     const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
     onCapabilities?.(promptCapabilities?.image === true)
-    let created
-    try {
-      created = await client.request('session/new', { cwd, mcpServers: [] })
-    } catch (error) {
-      if (/authentication required/i.test(String(error?.message ?? error))) {
-        throw new LlmError('Antigravity requires authentication before ACP can expose its model catalog', 'AUTH')
-      }
-      throw error
-    }
+    const created = await client.request('session/new', { cwd, mcpServers: [] })
     sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw new LlmError('Antigravity ACP returned no session ID during model discovery', 'INVALID_RESPONSE')
@@ -565,11 +371,9 @@ async function withCatalogSession(subprocess, cwd, inspect, onCapabilities) {
     return await inspect({ models, currentId, initialOptions, optionsFor })
   } finally {
     if (client && sessionId && closeSupported) {
-      try { await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS) } catch {}
+      try { await client.request('session/close', { sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS }) } catch {}
     }
-    if (client) {
-      try { await client.stop(SHUTDOWN_GRACE_MS) } catch {}
-    }
+    await client?.close()
   }
 }
 
@@ -618,6 +422,14 @@ function reasoningFor(subprocess, cwd, catalog, model) {
 }
 
 function failureCode(error) {
+  switch (error?.code) {
+    case 'ACP_AUTH_REQUIRED': return 'AUTH'
+    case 'ACP_TIMEOUT': return 'TIMEOUT'
+    case 'ACP_ABORTED': return 'ABORTED'
+    case 'ACP_INVALID_RESPONSE': case 'ACP_PROTOCOL_MISMATCH': return 'INVALID_RESPONSE'
+    case 'ACP_DISCONNECTED': case 'ACP_START_FAILED': case 'AGY_UNAVAILABLE': return 'TRANSPORT'
+    case 'ACP_REQUEST_TOO_LARGE': return 'PROMPT_TOO_LARGE'
+  }
   const message = String(error?.message ?? error)
   if (/authentication required|authenticate|login|credential|oauth|api key/i.test(message)) return 'AUTH'
   if (/timed out|timeout/i.test(message)) return 'TIMEOUT'
@@ -629,6 +441,9 @@ function failureCode(error) {
 
 function asLlmError(error, prefix = 'Antigravity ACP request failed') {
   if (error instanceof LlmError) return error
+  if (error?.code === 'ACP_AUTH_REQUIRED') {
+    return new LlmError('Antigravity requires sign-in. Open Settings → Antigravity, then retry.', 'AUTH')
+  }
   const message = `${prefix}: ${String(error?.message ?? error)}`
   return new LlmError(message, failureCode(error))
 }
@@ -710,8 +525,8 @@ function changesSession(resource, update, idle = false) {
 
 // Do not keep the previous stream closure (messages, chunks, attachments) in the pool.
 function watchIdle(resource) {
-  resource.client.permissionHandler = undefined
-  resource.client.updateHandler = params => {
+  resource.client.onPermission = undefined
+  resource.client.onUpdate = params => {
     if (params?.sessionId === resource.sessionId && changesSession(resource, params.update, true)) resource.dirty = true
   }
 }
@@ -739,12 +554,11 @@ async function closeConversation(resource) {
     watchIdle(resource)
     if (sessionId && closeSupported && !client.disconnected) {
       try {
-        await client.request('session/close', { sessionId }, CLOSE_TIMEOUT_MS)
+        await client.request('session/close', { sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS })
         clean = true
       } catch {}
     }
-    try { await client.stop(SHUTDOWN_GRACE_MS) } catch { clean = false }
-    client.updateHandler = undefined
+    await client.close()
   }
   return clean
 }
@@ -869,7 +683,7 @@ class AntigravityAdapter extends LlmAdapter {
     )
     const disabledModels = this.disabledModelIds()
     if (disabledModels.has(model) || disabledModels.has(info?.id)) {
-      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Built-in plugins → Antigravity.`, 'MODEL_DISABLED')
+      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Antigravity.`, 'MODEL_DISABLED')
     }
     return info
   }
@@ -877,30 +691,17 @@ class AntigravityAdapter extends LlmAdapter {
   async openConversation(resource, options, cwd, model, catalogModel, description, onUpdate, resumeId) {
     const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false']
       : ['--sandbox', ...(options.tools?.length ? ['--process-per-session'] : [])]
-    const { client } = await spawnAcp(this.subprocess, cwd, resource.controller.signal, args)
+    const { client, initialized } = await startAcpClient(this.subprocess, {
+      cwd, signal: resource.controller.signal, args, clientInfo,
+    })
     resource.client = client
     let latestConfigOptions
-    client.updateHandler = params => {
+    client.onUpdate = params => {
       if (params?.sessionId === resource.sessionId && params.update?.sessionUpdate === 'config_option_update') {
         const values = params.update.configOptions ?? params.update.config_options
         if (Array.isArray(values)) latestConfigOptions = values
       }
       onUpdate(params)
-    }
-    const initialized = await client.request('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        auth: { terminal: false },
-      },
-      clientInfo: { name: 'dsh-antigravity', version: PLUGIN_VERSION },
-    })
-    if (initialized?.protocolVersion !== ACP_PROTOCOL_VERSION) {
-      throw new LlmError(
-        `Antigravity ACP protocol version mismatch: expected ${ACP_PROTOCOL_VERSION}, received ${String(initialized?.protocolVersion)}`,
-        'INVALID_RESPONSE',
-      )
     }
     const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
     resource.supportsImages = promptCapabilities?.image === true
@@ -912,20 +713,9 @@ class AntigravityAdapter extends LlmAdapter {
     resource.canResume = Boolean(capabilities?.resume)
     resource.closeSupported = Boolean(capabilities?.close)
     if (resumeId && !resource.canResume) throw new Error('Antigravity ACP does not advertise session/resume')
-    let created
-    try {
-      created = await client.request(resumeId ? 'session/resume' : 'session/new', {
-        ...(resumeId && { sessionId: resumeId }), cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
-      })
-    } catch (error) {
-      if (/authentication required/i.test(String(error?.message ?? error))) {
-        throw new LlmError(
-          'Antigravity requires authentication. Sign in under Settings → Built-in plugins → Antigravity, then retry.',
-          'AUTH',
-        )
-      }
-      throw error
-    }
+    const created = await client.request(resumeId ? 'session/resume' : 'session/new', {
+      ...(resumeId && { sessionId: resumeId }), cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
+    })
     const sessionId = resumeId ?? created?.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0 || (resumeId && created?.sessionId && created.sessionId !== resumeId)) {
       throw new LlmError('Antigravity ACP returned an invalid session ID', 'INVALID_RESPONSE')
@@ -1036,9 +826,6 @@ class AntigravityAdapter extends LlmAdapter {
       }
       const onAbort = () => {
         cancelled = true
-        if (resource.sessionId) {
-          try { resource.client.notify('session/cancel', { sessionId: resource.sessionId }) } catch {}
-        }
         resource.bridge?.disarm()
         updates.push({ kind: 'abort' })
       }
@@ -1079,7 +866,7 @@ class AntigravityAdapter extends LlmAdapter {
         if (!call.start) await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
       }
       const { client, sessionId, bridge, supportsImages, selectedModel } = resource
-      client.updateHandler = onUpdate
+      client.onUpdate = onUpdate
       const startPrompt = prompt => {
         const promptUpdates = updates
         const state = { updates: promptUpdates, bridge, sessionId, signal: options.signal, calls: undefined }
@@ -1095,7 +882,6 @@ class AntigravityAdapter extends LlmAdapter {
           if (resource.pendingPrompt !== state) return
           resource.dirty = true
           resource.controller.abort()
-          try { client.notify('session/cancel', { sessionId }) } catch {}
           bridge?.disarm()
           void bridge?.close()
           promptUpdates.push({ kind: 'abort' })
@@ -1140,7 +926,7 @@ class AntigravityAdapter extends LlmAdapter {
       if (bridge) {
         // agy 1.5.x qualifies MCP tool names in ACP permission requests. This
         // grant allows contact with our endpoint; DSH authorizes execution.
-        client.permissionHandler = params => {
+        client.onPermission = params => {
           if (cancelled || options.signal?.aborted || params?.sessionId !== sessionId ||
               !bridge.ownsToolName(params.toolCall?.name) || !Array.isArray(params.options)) return
           const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
@@ -1151,7 +937,7 @@ class AntigravityAdapter extends LlmAdapter {
         nativeImages = await createNativeImages({
           sessionId, signal: options.signal, maxBytes: this.attachments?.imageLimits?.maxImageBytes,
         })
-        client.permissionHandler = params => {
+        client.onPermission = params => {
           if (!cancelled && !options.signal?.aborted && params?.sessionId === sessionId) return nativeImages.permission(params)
         }
       }
@@ -1215,7 +1001,7 @@ class AntigravityAdapter extends LlmAdapter {
           resource.completedToolNames.add(expectedName)
           resource.pendingToolNames?.clear()
           if (!retainHandoff) {
-            client.permissionHandler = undefined
+            client.onPermission = undefined
             pendingPrompt.cancelSent = true
             try { client.notify('session/cancel', { sessionId }) } catch {}
             bridge.disarm()

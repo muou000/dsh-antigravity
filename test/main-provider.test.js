@@ -1346,6 +1346,7 @@ test('ACP notifications and tool-shaped text remain display content', async t =>
 
 test('aborting a tool-enabled prompt releases the endpoint and emits an aborted finish', async t => {
   const controller = new AbortController()
+  const cancelled = []
   let endpoint
   const adapter = registerFixture(t, {
     async onSessionNew({ mcpServers }) {
@@ -1353,10 +1354,12 @@ test('aborting a tool-enabled prompt releases the endpoint and emits an aborted 
       if (endpoint) await discoverTools(endpoint)
     },
     onPrompt() { controller.abort() },
+    onCancel({ sessionId }) { cancelled.push(sessionId) },
   })
   const chunks = await turn(adapter, { tools: [marker], signal: controller.signal })
   assert.deepEqual(chunks.map(chunk => chunk.type), ['finish'])
   assert.equal(chunks[0].reason.kind, 'aborted')
+  assert.deepEqual(cancelled, ['discovery-session'])
   await assert.rejects(mcpPost(endpoint, 'tools/list', {}))
 })
 

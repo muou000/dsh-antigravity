@@ -19,6 +19,7 @@ export class AcpClientError extends Error {
 }
 
 const aborted = () => new AcpClientError('ACP_ABORTED', 'Antigravity ACP request cancelled.')
+const timedOut = rpcCode => new AcpClientError('ACP_TIMEOUT', 'Antigravity ACP request timed out.', rpcCode)
 const disconnected = () => new AcpClientError('ACP_DISCONNECTED', 'Antigravity ACP connection closed.')
 const invalidResponse = () => new AcpClientError('ACP_INVALID_RESPONSE', 'Antigravity sent invalid ACP data.')
 
@@ -33,11 +34,16 @@ async function* frames(stdout, maxFrameBytes) {
       const end = newline === -1 ? bytes.length : newline
       if (end > start) {
         length += end - start
-        if (length > maxFrameBytes) throw invalidResponse()
+        // A CR can arrive in a separate chunk from the LF that completes it.
+        if (length > maxFrameBytes && !(length === maxFrameBytes + 1 && bytes[end - 1] === 13)) throw invalidResponse()
         chunks.push(bytes.subarray(start, end))
       }
       if (newline === -1) break
-      if (length) yield Buffer.concat(chunks, length).toString('utf8')
+      if (length) {
+        const frame = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length)
+        if (frame[length - 1] === 13) length--
+        if (length) yield frame.toString('utf8', 0, length)
+      }
       chunks = []
       length = 0
       start = newline + 1
@@ -138,10 +144,12 @@ class AcpClient {
         if (!pending) continue
         if (hasError) {
           // The remote message and data may contain prompt text, credentials, or paths.
-          const auth = /\bauthentication required\b/i.test(String(message.error.message ?? '')) || message.error.code === -32000
-          pending.reject(auth
-            ? new AcpClientError('ACP_AUTH_REQUIRED', 'Sign in to Antigravity before running the agent.', message.error.code)
-            : new AcpClientError('ACP_RPC_FAILED', 'Antigravity rejected an ACP request.', message.error.code))
+          const { code, message: detail } = message.error
+          if (code === -32000 || /\bauthentication required\b/i.test(detail)) {
+            pending.reject(new AcpClientError('ACP_AUTH_REQUIRED', 'Sign in to Antigravity before running the agent.', code))
+          } else if (/timeout|timed out/i.test(detail)) {
+            pending.reject(timedOut(code))
+          } else pending.reject(new AcpClientError('ACP_RPC_FAILED', 'Antigravity rejected an ACP request.', code))
         } else pending.resolve(message.result)
       }
     } catch (error) {
@@ -185,7 +193,7 @@ class AcpClient {
       }
       const onAbort = () => interrupt(aborted())
       this.pending.set(id, pending)
-      timer = setTimeout(() => interrupt(new AcpClientError('ACP_TIMEOUT', 'Antigravity ACP request timed out.')), timeoutMs)
+      timer = setTimeout(() => interrupt(timedOut()), timeoutMs)
       signal?.addEventListener('abort', onAbort, { once: true })
       try { this.send({ jsonrpc: '2.0', id, method, params }) }
       catch (error) { pending.reject(error) }

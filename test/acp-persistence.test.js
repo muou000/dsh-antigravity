@@ -163,7 +163,11 @@ test('consume before prompt: a failed resumed generation and retry never reuse t
   const behavior = {}, f = await fixture(t, behavior), a = f.adapter()
   const answer = await f.turn(a, [first]); await a.dispose()
   behavior.onRequest = ({ method }) => { if (method === 'session/prompt') throw new Error('generation failed after submission') }
-  await assert.rejects(f.turn(f.adapter(), [first, answer, next]), /failed after submission/)
+  await assert.rejects(f.turn(f.adapter(), [first, answer, next]), error => {
+    assert.match(error.message, /rejected an ACP request/)
+    assert.doesNotMatch(error.message, /failed after submission/)
+    return true
+  })
   assert.equal(f.prompts().length, 2)
   behavior.onRequest = undefined
   await f.turn(f.adapter(), [first, answer, next])
