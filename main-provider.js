@@ -799,6 +799,11 @@ class AntigravityAdapter extends LlmAdapter {
     let updates
     try {
       const description = imageRequest(options)
+      const imagePrompt = description && [textBlock(
+        `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
+      )]
+      // This standalone request has no replayable history to compact.
+      if (imagePrompt) checkPromptSize(imagePrompt, {})
       const state = await waitForCatalog(catalog ?? this.catalogFor(), options.signal)
       const model = options.model || DEFAULT_MODEL
       const catalogModel = this.routeModel(model, state)
@@ -887,9 +892,7 @@ class AntigravityAdapter extends LlmAdapter {
         // Retained sessions already have the system prompt, tool guidance and
         // committed prior turns. Encode only messages after the verified cursor.
         const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
-        promptBlocks = description ? [textBlock(
-          `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
-        )] : await promptContent(
+        promptBlocks = imagePrompt ?? await promptContent(
           promptOptions,
           this.attachments,
           supportsImages,

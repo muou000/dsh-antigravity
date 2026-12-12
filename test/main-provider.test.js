@@ -1522,6 +1522,15 @@ test('explicit image mode isolates the prompt and reports a missing artifact', a
   assert.equal(chunks.at(-1).reason.failure.code, 'IMAGE_NOT_GENERATED')
 })
 
+test('oversized image descriptions fail before an image worker is started', async t => {
+  let sessions = 0
+  const adapter = registerFixture(t, { onSessionNew() { sessions++ } }, imageStore)
+  await adapter.settingsModels()
+  const messages = [firstUser, { role: 'assistant', content: [] }, reuseUser('u2', '/image ' + '图'.repeat(60_000))]
+  await assert.rejects(turn(adapter, { ...reuseOptions, messages }), { code: 'PROMPT_TOO_LARGE' })
+  assert.equal(sessions, 1, 'only catalog discovery runs')
+})
+
 test('a submitted image request is not automatically retried on an ambiguous timeout', async t => {
   const adapter = registerFixture(t, {
     sessionId: 'f879eee8-c2d7-4cb4-919b-88c54b0a0867',
