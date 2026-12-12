@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
 import { imageRequest } from './image-request.js'
-import { checkPromptSize, promptBytes } from './prompt-budget.js'
+import { checkPromptSize, promptBytes, TEXT_BUDGET } from './prompt-budget.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
@@ -134,6 +134,75 @@ function resourceLinkForFile(ref, attachments) {
     ...(mimeType ? { mimeType } : {}),
     ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
   }
+}
+
+async function mcpContentForToolResult(message, attachments, readImage, signal) {
+  const content = []
+  for (const block of message.content ?? []) {
+    if (block?.type === 'text') {
+      content.push({ type: 'text', text: String(block.text ?? '') })
+    } else if (block?.type === 'image' && typeof attachments?.readImageRequest === 'function') {
+      try {
+        const image = await attachments.readImageRequest(block.attachment, readImage(block.attachment), signal)
+        if (image?.data instanceof Uint8Array && typeof image.mediaType === 'string') {
+          content.push({ type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType })
+        } else {
+          content.push({ type: 'text', text: `[Image ${String(block.attachment?.name ?? '')} is unavailable.]` })
+        }
+      } catch {
+        content.push({ type: 'text', text: `[Image ${String(block.attachment?.name ?? '')} is unavailable.]` })
+      }
+    } else if (block?.type === 'file') {
+      content.push(resourceLinkForFile(block.attachment, attachments))
+    } else if (block?.type === 'image') {
+      content.push({ type: 'text', text: `[Image ${String(block.attachment?.name ?? '')} is unavailable.]` })
+    } else {
+      let text
+      try { text = JSON.stringify(block) } catch { text = '[unserializable tool result]' }
+      content.push({ type: 'text', text: text ?? '[empty tool result]' })
+    }
+  }
+  return content.length ? content : [{ type: 'text', text: '(no content)' }]
+}
+
+async function resolveMcpHandoff(pending, options, attachments, readImage) {
+  const start = pending.start
+  const assistant = options.messages?.[start - 1]
+  const toolBlocks = assistant?.role === 'assistant'
+    ? assistant.content.filter(block => block.type === 'tool-call') : []
+  const sameCalls = toolBlocks.length === pending.calls.length && toolBlocks.every((block, index) =>
+    block.name === pending.calls[index].name && block.arguments === pending.calls[index].arguments)
+  if (!sameCalls) throw new LlmError('The DSH tool handoff no longer matches the pending Antigravity MCP call.', 'TOOL_HANDOFF_MISMATCH')
+
+  const results = new Map(options.messages.slice(start).filter(message => message.role === 'tool')
+    .map(message => [message.toolCallId, message]))
+  const messages = toolBlocks.map(block => results.get(block.id))
+  if (messages.some(message => !message) || new Set(toolBlocks.map(block => block.id)).size !== toolBlocks.length) {
+    throw new LlmError('The DSH tool results are incomplete for the pending Antigravity MCP call.', 'TOOL_HANDOFF_MISMATCH')
+  }
+  const toolMessages = options.messages.slice(start).filter(message => message.role === 'tool')
+  if (toolMessages.length !== messages.length || new Set(toolMessages.map(message => message.toolCallId)).size !== toolMessages.length) {
+    throw new LlmError('The DSH tool results contain duplicate or unexpected call IDs.', 'TOOL_HANDOFF_MISMATCH')
+  }
+
+  const content = []
+  for (let i = 0; i < messages.length; i++) {
+    if (messages.length > 1) content.push({ type: 'text', text: `Result from ${toolBlocks[i].name}:` })
+    content.push(...await mcpContentForToolResult(messages[i], attachments, readImage, options.signal))
+  }
+  const lastResult = Math.max(...messages.map(message => options.messages.indexOf(message)))
+  const handoffText = content.map(block => block.type === 'text' ? block.text : '').join('\n')
+  if (Buffer.byteLength(handoffText, 'utf8') > TEXT_BUDGET) {
+    throw new LlmError(`Antigravity tool result handoff exceeds its safe replay budget (${Buffer.byteLength(handoffText, 'utf8')} / ${TEXT_BUDGET} UTF-8 bytes).`, 'ANTIGRAVITY_REPLAY_TOO_LARGE')
+  }
+  for (const message of options.messages.slice(lastResult + 1).filter(message => message.role === 'user')) {
+    content.push({ type: 'text', text: `Additional DSH context (${String(message.source?.kind ?? 'context')}):` })
+    content.push(...await mcpContentForToolResult(message, attachments, readImage, options.signal))
+  }
+  if (!pending.bridge.respond({ content, ...(messages.some(message => message.isError === true) ? { isError: true } : {}) })) {
+    throw new LlmError('The pending Antigravity MCP call is no longer available.', 'TOOL_HANDOFF_EXPIRED')
+  }
+  pending.calls = undefined
 }
 
 function encodePrompt(options, attachments, supportsImages, bridge) {
@@ -628,6 +697,17 @@ function configSelection(options, overrides = {}) {
 
 function changesSession(resource, update, idle = false) {
   const kind = update?.sessionUpdate
+  if (kind === 'tool_call_update') {
+    const name = update.name ?? update.toolCall?.name
+    if (resource.bridge?.ownsToolName?.(name)) {
+      if (!resource.completedToolNames?.has(name)) {
+        resource.pendingToolNames ??= new Set()
+        resource.pendingToolNames.add(name)
+      }
+      return false
+    }
+    return true
+  }
   if (kind === 'config_option_update') {
     // agy 1.5.23 broadcasts the current model, effort and mode at prompt start.
     const selection = configSelection(update.configOptions ?? update.config_options)
@@ -647,10 +727,21 @@ function watchIdle(resource) {
 
 async function closeConversation(resource) {
   const { client, sessionId, closeSupported, bridge } = resource
+  const pendingPrompt = resource.pendingPrompt
   let clean = false
+  if (pendingPrompt) {
+    pendingPrompt.signal?.removeEventListener('abort', pendingPrompt.abortListener)
+    if (!pendingPrompt.cancelSent) {
+      try { client?.notify('session/cancel', { sessionId }) } catch {}
+    }
+  }
   if (bridge) {
     bridge.disarm()
     await bridge.close()
+  }
+  if (pendingPrompt) {
+    await settleToolPrompt(pendingPrompt.promptPromise, undefined, SHUTDOWN_GRACE_MS)
+    resource.pendingPrompt = undefined
   }
   if (client) {
     // Observe any late transcript changes until the upstream session is closed.
@@ -679,7 +770,7 @@ class AntigravityAdapter extends LlmAdapter {
     this.cursorStore = cursorStore
     this.conversations = new ConversationPool(closeConversation, { publish: idle => {
       const { resource, key, owner, cursor, route } = idle
-      if (resource.canResume && resource.selection) this.cursorStore?.publish(key, owner, {
+      if (resource.canResume && resource.selection && cursor.kind !== 'handoff') this.cursorStore?.publish(key, owner, {
         cursor, route, selection: resource.selection, sessionId: resource.sessionId,
       })
     } })
@@ -912,6 +1003,8 @@ class AntigravityAdapter extends LlmAdapter {
     let call, cursor, detachAbort, imageCwd, nativeImages
     let cancelled = false
     let toolCalls
+    let pendingPrompt
+    let updates
     try {
       const description = imageRequest(options)
       const state = await waitForCatalog(catalog ?? this.catalogFor(), options.signal)
@@ -924,8 +1017,11 @@ class AntigravityAdapter extends LlmAdapter {
       const key = reusable ? options.sessionId : undefined
       call = this.conversations.begin(key, key && conversationRoute(options, cwd, catalogModel.id), options)
       const resource = call.resource
-      const updates = new AsyncQueue()
+      const retainHandoff = Boolean(key && call.retain && !description)
+      pendingPrompt = call.start ? resource.pendingPrompt : undefined
+      updates = pendingPrompt?.updates ?? new AsyncQueue()
       const readUsage = createUsageReader()
+      let usageUpdateSeen = false
       let context
       let inPrompt = false
       const onUpdate = params => {
@@ -933,7 +1029,7 @@ class AntigravityAdapter extends LlmAdapter {
         const update = params.update
         if (update?.sessionUpdate === 'usage_update') {
           if (resource.modelReady) {
-            readUsage(update.usage)
+            if (readUsage(update.usage)) usageUpdateSeen = true
             const snapshot = !description && contextOf(update)
             if (snapshot) {
               context = snapshot
@@ -943,7 +1039,7 @@ class AntigravityAdapter extends LlmAdapter {
           return
         }
         // Only the active session/prompt can contribute output to this DSH response.
-        if (!inPrompt && !call.start) return
+        if (!inPrompt && !call.start && !resource.pendingPrompt) return
         if (changesSession(resource, update, !inPrompt)) resource.dirty = true
         if (inPrompt) updates.push({ kind: 'update', update })
       }
@@ -993,25 +1089,57 @@ class AntigravityAdapter extends LlmAdapter {
       }
       const { client, sessionId, bridge, supportsImages, selectedModel } = resource
       client.updateHandler = onUpdate
+      const startPrompt = prompt => {
+        const promptUpdates = updates
+        const state = { updates: promptUpdates, bridge, sessionId, signal: options.signal, calls: undefined }
+        resource.pendingPrompt = state
+        state.promptPromise = client.request('session/prompt', { sessionId, prompt }).then(result => {
+          bridge?.disarm()
+          promptUpdates.push({ kind: 'response', result })
+          return result
+        }).catch(error => {
+          promptUpdates.push({ kind: 'error', error })
+        })
+        state.abortListener = () => {
+          if (resource.pendingPrompt !== state) return
+          resource.dirty = true
+          resource.controller.abort()
+          try { client.notify('session/cancel', { sessionId }) } catch {}
+          bridge?.disarm()
+          void bridge?.close()
+          promptUpdates.push({ kind: 'abort' })
+          if (key) this.conversations.release(key, false, resource)
+        }
+        options.signal?.addEventListener('abort', state.abortListener, { once: true })
+        return state
+      }
       resource.controller.signal.throwIfAborted()
-      // Retained sessions already have the system prompt, tool guidance and all
-      // committed prior turns. Only encode the new user messages on this path.
-      const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
-      const promptBlocks = description ? [textBlock(
-        `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
-      )] : await promptContent(
-        promptOptions,
-        this.attachments,
-        supportsImages,
-        ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
-        call.start && !call.resumed ? undefined : bridge,
-      )
+      // A pending prompt is still waiting for its MCP result. Its next DSH
+      // model step resolves that request instead of submitting duplicate history.
+      let promptBlocks
+      if (!pendingPrompt) {
+        // Retained sessions already have the system prompt, tool guidance and
+        // committed prior turns. Encode only messages after the verified cursor.
+        const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
+        promptBlocks = description ? [textBlock(
+          `Generate exactly one image from the description below, without reference images. If generate_image is available, use it directly. If image generation is provided by a subagent, call invoke_subagent once with TypeName "image-generator" and Role "Image Generator" and pass it the description. Wait for that image to finish. Use only one generation route. The client will display the result. Do not copy the file or include paths or Markdown image links in your reply.\n\n${description}`,
+        )] : await promptContent(
+          promptOptions,
+          this.attachments,
+          supportsImages,
+          ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
+          call.start && !call.resumed ? undefined : bridge,
+        )
+      }
       if (cancelled || options.signal?.aborted) {
         yield { type: 'finish', reason: finishFor('cancelled', true) }
         return
       }
       if (call.start && (resource.dirty || client.disconnected)) {
-        // No prompt has been submitted on this transport. Rebuild from DSH safely.
+        // The verified cursor no longer describes the upstream state. Cancel
+        // that session before rebuilding from the committed DSH history.
+        resource.dirty = true
+        await closeConversation(resource)
         yield* this.stream(options, catalog)
         return
       }
@@ -1029,7 +1157,7 @@ class AntigravityAdapter extends LlmAdapter {
           const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
           if (once) return { outcome: 'selected', optionId: once.optionId }
         }
-        bridge.arm(calls => updates.push({ kind: 'tool', calls }))
+        bridge.arm((calls, toolName) => updates.push({ kind: 'tool', calls, toolName }))
       } else if (description) {
         nativeImages = await createNativeImages({
           sessionId, signal: options.signal, maxBytes: this.attachments?.imageLimits?.maxImageBytes,
@@ -1038,17 +1166,28 @@ class AntigravityAdapter extends LlmAdapter {
           if (!cancelled && !options.signal?.aborted && params?.sessionId === sessionId) return nativeImages.permission(params)
         }
       }
-      inPrompt = true
-      const promptPromise = client.request('session/prompt', {
-        sessionId,
-        prompt: promptBlocks,
-      }).then(result => {
-        bridge?.disarm()
-        updates.push({ kind: 'response', result })
-        return result
-      }).catch(error => {
-        updates.push({ kind: 'error', error })
-      })
+      if (pendingPrompt) {
+        try {
+          if (!pendingPrompt.calls?.length || pendingPrompt.bridge !== bridge) throw new Error('pending MCP call missing')
+          pendingPrompt.start = call.start
+          inPrompt = true
+          await resolveMcpHandoff(
+            pendingPrompt,
+            options,
+            this.attachments,
+            ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
+          )
+        } catch {
+          resource.dirty = true
+          await closeConversation(resource)
+          yield* this.stream(options, catalog)
+          return
+        }
+        options.signal?.throwIfAborted()
+      } else {
+        inPrompt = true
+        pendingPrompt = startPrompt(promptBlocks)
+      }
 
       const imageOutput = createImageOutput(this.attachments, options.signal)
       let nextIndex = 0
@@ -1078,11 +1217,24 @@ class AntigravityAdapter extends LlmAdapter {
         }
         if (item.kind === 'tool') {
           toolCalls = item.calls
-          client.permissionHandler = undefined
-          try { client.notify('session/cancel', { sessionId }) } catch {}
-          // Release the outstanding MCP request so agy can settle its prompt.
-          void bridge.close()
-          response = await settleToolPrompt(promptPromise, options.signal)
+          pendingPrompt.calls = item.calls
+          const expectedName = `mcp_${bridge.server.name}_${item.toolName}`
+          const observedNames = resource.pendingToolNames ?? new Set()
+          if ([...observedNames].some(name => name !== expectedName)) resource.dirty = true
+          resource.completedToolNames ??= new Set()
+          resource.completedToolNames.add(expectedName)
+          resource.pendingToolNames?.clear()
+          if (!retainHandoff) {
+            client.permissionHandler = undefined
+            pendingPrompt.cancelSent = true
+            try { client.notify('session/cancel', { sessionId }) } catch {}
+            bridge.disarm()
+            void bridge.close()
+            response = await settleToolPrompt(pendingPrompt.promptPromise, options.signal)
+            pendingPrompt.signal?.removeEventListener('abort', pendingPrompt.abortListener)
+            if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
+            pendingPrompt = undefined
+          }
           break
         }
         if (item.kind === 'error') throw item.error
@@ -1116,20 +1268,28 @@ class AntigravityAdapter extends LlmAdapter {
       }
 
       inPrompt = false
-      bridge?.disarm()
-      watchIdle(resource)
+      if (!toolCalls) {
+        if (resource.pendingToolNames?.size) resource.dirty = true
+        bridge?.disarm()
+        pendingPrompt?.signal?.removeEventListener('abort', pendingPrompt.abortListener)
+        if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
+        watchIdle(resource)
+      }
       if (activeText) yield endText()
       if (nativeImages && response?.stopReason === 'end_turn' && !imageCount) {
         for (const { bytes, mimeType } of await nativeImages.collect()) {
           yield imageBlock(await imageOutput.saveBytes(bytes, mimeType))
         }
       }
-      const usage = readUsage(response?.usage)
+      // A retained ACP prompt can span multiple DSH tool steps. Prefer this
+      // stream's usage_update sample over a prompt-level aggregate response.
+      const usage = usageUpdateSeen ? readUsage() : readUsage(response?.usage)
       if (usage) yield { type: 'usage', usage }
-      for (const call of toolCalls ?? []) {
+      for (const toolCall of toolCalls ?? []) {
         if (cancelled || options.signal?.aborted) break
         const index = nextIndex++
-        const block = { type: 'tool-call', id: randomUUID(), ...call }
+        const block = { type: 'tool-call', id: randomUUID(), ...toolCall }
+        if (call.retain) answer.push(block)
         yield { type: 'block-start', index, blockType: 'tool-call' }
         if (cancelled || options.signal?.aborted) break
         yield { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments }
@@ -1143,7 +1303,9 @@ class AntigravityAdapter extends LlmAdapter {
           code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',
         } } }
       } else {
-        if (call.retain && !resource.dirty && !imageCount && !toolCalls && response?.stopReason === 'end_turn' && finish.kind === 'stop') {
+        if (retainHandoff && call.retain && !resource.dirty && !imageCount && finish.kind === 'tool-calls' && resource.pendingPrompt?.calls) {
+          cursor = checkpoint(options.messages, answer, 'handoff')
+        } else if (call.retain && !resource.dirty && !imageCount && !toolCalls && response?.stopReason === 'end_turn' && finish.kind === 'stop') {
           cursor = checkpoint(options.messages, answer)
         }
         const metadata = { ...(context && { antigravityContext: context }), ...(cursor && { antigravityTurn: cursor.receipt }) }

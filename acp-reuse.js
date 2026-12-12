@@ -18,8 +18,27 @@ export function conversationRoute(options, cwd, model) {
     options.system, options.tools ?? [], options.temperature, options.maxTokens, options.stop])
 }
 
-export function checkpoint(messages, answer) {
-  return { count: messages.length, prefix: historyDigest(messages, messages.length), answer: digest(answer), receipt: randomUUID() }
+export function checkpoint(messages, answer, kind = 'answer') {
+  return { count: messages.length, prefix: historyDigest(messages, messages.length), answer: digest(answer), receipt: randomUUID(), kind }
+}
+
+function validToolHandoff(messages, start, assistant) {
+  const ids = assistant.content.filter(block => block.type === 'tool-call').map(block => block.id)
+  if (!ids.length || ids.some(id => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length) return false
+  const expected = new Set(ids), received = new Set()
+  let inputsStarted = false
+  for (const message of messages.slice(start)) {
+    if (message.role === 'tool') {
+      if (inputsStarted || !expected.has(message.toolCallId) || received.has(message.toolCallId)) return false
+      received.add(message.toolCallId)
+    } else if (message.role === 'user') {
+      if (message.source?.kind === 'user') return false
+      inputsStarted = true
+    } else {
+      return false
+    }
+  }
+  return received.size === expected.size
 }
 
 export function continuationStart(prior, options) {
@@ -29,7 +48,12 @@ export function continuationStart(prior, options) {
   if (assistant?.role !== 'assistant' || !assistant.source || assistant.source.provider !== options.provider || assistant.source.model !== options.model ||
       assistant.source.replayState?.response?.antigravityTurn !== prior.receipt || digest(assistant.content) !== prior.answer) return 0
   const start = prior.count + 1
-  if (start >= messages.length || !messages.slice(start).every(message => message.role === 'user')) return 0
+  if (start >= messages.length) return 0
+  if (prior.kind === 'handoff') {
+    if (!validToolHandoff(messages, start, assistant)) return 0
+  } else if (!messages.slice(start).every(message => message.role === 'user')) {
+    return 0
+  }
   return historyDigest(messages, prior.count) === prior.prefix ? start : 0
 }
 
@@ -92,7 +116,8 @@ export class ConversationPool {
     return done
   }
 
-  release(key, preserve) {
+  release(key, preserve, expectedResource) {
+    if (expectedResource && this.idle.get(key)?.resource !== expectedResource) return
     const idle = this.take(key)
     if (idle) this.retire(idle.resource, preserve ? idle : undefined)
   }

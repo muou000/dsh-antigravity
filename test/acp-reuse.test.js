@@ -42,6 +42,52 @@ test('idle TTL starts at each settlement and cannot expire an active continuatio
   await pool.end(fresh)
 })
 
+test('tool handoff continuation reuses only the exact DSH calls and results', async t => {
+  const closed = []
+  const pool = new ConversationPool(async resource => { closed.push(resource) })
+  t.after(() => pool.dispose())
+  const handoff = key => {
+    const call = pool.begin(key, route, request)
+    call.resource.client = { disconnected: false }
+    const toolCall = { type: 'tool-call', id: `call-${key}`, name: 'lookup', arguments: '{"key":"x"}' }
+    const cursor = checkpoint(request.messages, [toolCall], 'handoff')
+    pool.end(call, cursor)
+    const assistant = { id: `assistant-${key}`, role: 'assistant', content: [toolCall], source: {
+      kind: 'model', provider: request.provider, model: request.model,
+      replayState: { response: { antigravityTurn: cursor.receipt } },
+    } }
+    const result = { role: 'tool', toolCallId: toolCall.id, content: [{ type: 'text', text: 'Found it.' }] }
+    const context = { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Workspace context.' }] }
+    return { call, cursor, resource: call.resource, assistant, result, context,
+      messages: [...structuredClone(request.messages), assistant, result, context] }
+  }
+
+  const valid = handoff('valid')
+  const continuation = pool.begin('valid', route, { ...request, messages: valid.messages })
+  assert.equal(continuation.resource, valid.resource)
+  assert.equal(continuation.start, 2)
+  await pool.end(continuation)
+
+  const invalid = [
+    ['edited prefix', state => { state.messages[0].content[0].text = 'Edited.' }],
+    ['edited assistant tool call', state => { state.messages[1].content[0].arguments = '{"key":"changed"}' }],
+    ['missing tool result', state => { state.messages.splice(2, 1) }],
+    ['wrong tool result id', state => { state.messages[2].toolCallId = 'other-call' }],
+    ['new human input', state => { state.messages.push({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'New request' }] }) }],
+    ['duplicate tool call ID', state => { state.messages[1].content.push({ ...state.messages[1].content[0] }) }],
+    ['missing handoff receipt', state => { delete state.messages[1].source.replayState }],
+  ]
+  for (const [label, change] of invalid) {
+    const state = handoff(label)
+    change(state)
+    const rebuilt = pool.begin(label, route, { ...request, messages: state.messages })
+    assert.notEqual(rebuilt.resource, state.resource, label)
+    assert.equal(rebuilt.start, 0, label)
+    await pool.end(rebuilt)
+  }
+  assert.ok(closed.length >= invalid.length + 1)
+})
+
 test('capacity evicts the least recently settled resource and cancels its expiry timer', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const closed = []

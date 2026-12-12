@@ -65,9 +65,11 @@ export async function openToolBridge(tools, onCalls) {
   const authorization = `Bearer ${randomBytes(32).toString('base64url')}`
   let handoff
   let accepted = false
+  let pendingCall
   let listed = false
   let closing
   let url
+  const qualifiedNames = new Set(declarations.map(tool => `mcp_${serverName}_${tool.name}`))
 
   async function handle(req, res) {
     if (req.url !== '/mcp') return reply(res, 404)
@@ -122,9 +124,16 @@ export async function openToolBridge(tools, onCalls) {
         }
         const batch = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }))
         accepted = true
-        await activeHandoff(batch)
-        // DSH runs the native calls and supplies their results on the next model step.
-        // Leave this request pending until the provider closes the transport.
+        pendingCall = { id, res, calls: batch, toolName: params.name }
+        try {
+          await activeHandoff(batch, params.name)
+        } catch {
+          pendingCall = undefined
+          accepted = false
+          return rpcError(res, id, -32000, 'Tool handoff failed')
+        }
+        // The Host executes these calls after the current DSH model step. The
+        // next provider step returns their results here to continue this ACP prompt.
         return
       }
       default: return rpcError(res, id, -32601, 'Method not found')
@@ -153,10 +162,21 @@ export async function openToolBridge(tools, onCalls) {
     server: { type: 'http', name: serverName, url: url.href, headers: [{ name: 'Authorization', value: authorization }] },
     batchName,
     get listed() { return listed },
+    ownsToolName(name) { return qualifiedNames.has(name) },
     arm(callback = onCalls) { handoff = callback },
     disarm() { handoff = undefined },
+    respond(result) {
+      const pending = pendingCall
+      if (!pending || pending.res.writableEnded || pending.res.destroyed) return false
+      pendingCall = undefined
+      accepted = false
+      reply(pending.res, 200, { jsonrpc: '2.0', id: pending.id, result })
+      return true
+    },
     close() {
       if (!closing) {
+        pendingCall = undefined
+        accepted = false
         closing = new Promise(resolve => listener.close(resolve))
         listener.closeAllConnections()
       }

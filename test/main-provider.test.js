@@ -776,6 +776,24 @@ function settledAssistant(chunks, id = 'a1') {
   return { id, role: 'assistant', source, content: chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block) }
 }
 
+test('rejects an oversized same-session MCP result handoff before responding to ACP', { timeout: 10000 }, async t => {
+  const endpoint = []
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) { if (mcpServers[0]) { endpoint.push(mcpServers[0]); await discoverTools(mcpServers[0]) } },
+    async onPrompt({ sessionId }, peer) {
+      const result = mcpPost(endpoint[0], 'tools/call', { name: marker.name, arguments: { position: 1 } })
+      await result
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } })
+      return { stopReason: 'end_turn' }
+    },
+  })
+  const first = await turn(adapter, { ...reuseOptions, tools: [marker], messages: [firstUser] })
+  const assistant = settledAssistant(first)
+  const call = assistant.content.find(block => block.type === 'tool-call')
+  const huge = { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'x'.repeat(180_001) }] }
+  await assert.rejects(turn(adapter, { ...reuseOptions, tools: [marker], messages: [firstUser, assistant, huge] }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+})
+
 test('reuse sends only new user messages and re-arms the same MCP bridge until actual tool handoff', { timeout: 10000 }, async t => {
   const endpoints = []
   const prompts = []
@@ -798,9 +816,9 @@ test('reuse sends only new user messages and re-arms the same MCP bridge until a
         return { stopReason: 'end_turn', usage: { inputTokens: 15, outputTokens: 4, totalTokens: 19 } }
       }
       if (prompts.length === 2) {
-        pendingCall = mcpPost(endpoints.at(-1), 'tools/call', { name: marker.name, arguments: { position: 2 } }).catch(() => {})
+        pendingCall = mcpPost(endpoints.at(-1), 'tools/call', { name: marker.name, arguments: { position: 2 } })
+          .then(response => response.json()).catch(() => {})
         await pendingCall
-        return { stopReason: 'cancelled' }
       }
     },
   })
@@ -811,7 +829,6 @@ test('reuse sends only new user messages and re-arms the same MCP bridge until a
   const idle = await mcpPost(endpoints[0], 'tools/call', { name: marker.name, arguments: { position: 9 } })
   assert.ok((await idle.json()).error, 'the live bridge refuses tool calls between turns')
   const next = await turn(adapter, { ...options, tools: structuredClone(options.tools), messages: structuredClone(history) })
-  await pendingCall
   assert.equal(endpoints.length, 1)
   assert.equal(peers[0], peers[1])
   assert.match(prompts[0], /Answer briefly\./)
@@ -827,10 +844,13 @@ test('reuse sends only new user messages and re-arms the same MCP bridge until a
   const result = { id: 'r1', role: 'tool', source: { kind: 'tool', callId: call.id }, toolCallId: call.id,
     content: [{ type: 'text', text: 'Tool result: violet.' }] }
   await turn(adapter, { ...options, messages: [...history, toolAssistant, result] })
-  assert.equal(endpoints.length, 2)
-  assert.match(prompts[2], /heliotrope/)
-  assert.match(prompts[2], /Tool result: violet\./)
-  await assert.rejects(mcpPost(endpoints[0], 'tools/list', {}))
+  const toolReply = await pendingCall
+  assert.equal(endpoints.length, 1)
+  assert.equal(prompts.length, 2, 'the ACP prompt continues after the MCP result instead of opening another prompt')
+  assert.equal(peers[0], peers[1])
+  assert.match(toolReply.result.content.map(block => block.text ?? '').join('\n'), /Tool result: violet\./)
+  assert.deepEqual((await (await mcpPost(endpoints[0], 'tools/list', {})).json()).result.tools.length, 2)
+  assert.ok((await (await mcpPost(endpoints[0], 'tools/call', { name: marker.name, arguments: { position: 9 } })).json()).error)
 })
 
 for (const [variant, change] of [
