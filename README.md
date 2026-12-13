@@ -8,7 +8,7 @@
 
 ## 安装和使用
 
-1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。本版针对 DSH `0.2.2-rc.5`，已用 `agy 1.5.25` 验证 ACP 模型发现。
+1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。本版兼容 DSH `0.3.x`，已用 `agy 1.5.25` 验证 ACP 模型发现。
 2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型与子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
 3. 打开 **设置 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
 4. 在 DSH 对话的模型选择器中选择 **Antigravity** 及所需模型。对话可使用当前 DSH 会话提供的 MCP 工具和允许加载的 Skill。
@@ -42,6 +42,10 @@ Windows 上的 WSL 共享工作区由 Windows 版 `agy` 提供模型服务。插
 - 工具执行期间若 ACP 请求已超时，下一步会从 DSH 已记录的工具结果重建对话。工具结果和追加上下文一起计入请求预算。
 - 主对话和子代理都会在启动生图前检查完整描述（含生成指令）的 180,000 字节 UTF-8 预算。超限时请缩短描述。
 - 重新登录时清除上一账号的模型列表和额度显示。若设置读取失败，可点击刷新模型，同时重试模型和子代理开关。
+
+## 2.2.8 升级说明
+
+适配 DSH 0.3 的 LLM 与 Typert Remote/Gateway 接口。更新后请完整退出并重启 DSH；原有模型开关和 CLI 登录可继续使用。
 
 ## 开发验证
 

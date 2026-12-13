@@ -64,6 +64,7 @@ function packedExport(subpath = '') {
 async function checkExtracted() {
   const { default: manifest } = await import(packedExport('/package.json'), { with: { type: 'json' } })
   assert.equal(manifest.name, packageName)
+  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.1 <0.4.0')
   assert.equal(manifest.dsh.client.platform, 'web')
   for (const dependency of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-ui-settings']) {
     assert.ok(manifest.dsh.client.inject.includes(dependency), `Missing Client dependency: ${dependency}`)

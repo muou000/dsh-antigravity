@@ -594,7 +594,7 @@ test('sends image bytes and file handles as ordered ACP content blocks', async (
       }],
     })) {}
 
-    assert.deepEqual(imageTarget, { width: 2, height: 1, maxBytes: 3 })
+    assert.deepEqual(imageTarget, { width: 2, height: 1, maxImageBytes: 3, imageTargetBytes: 3 })
     const imageIndex = prompt.findIndex(block => block.type === 'image')
     const fileIndex = prompt.findIndex(block => block.type === 'resource_link')
     assert.ok(imageIndex > 0)
