@@ -1,3 +1,14 @@
+# Antigravity replay recovery uses DSH's native summarizer. The base profile
+# keeps this optional backend disabled, so enable it when this bundle is used.
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+  disabled: false
+  config:
+    auto: true
+- id: tool-result-pruner
+  name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+  disabled: false
+  config: {}
 - insert:
     - id: llm-antigravity
       name: '@muou000/dsh-antigravity'

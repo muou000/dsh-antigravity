@@ -73,7 +73,7 @@ async function checkExtracted() {
     'The independent settings page must not depend on the built-in plugins section')
   const patch = readFileSync(packedFile(resolve(scriptDir, manifest.dsh.bundle.patch)), 'utf8')
   assert.match(patch, /^\s*-\s+insert:[ \t]*$/m)
-  const bundleRows = patch.split(/^[ \t]+-[ \t]+id:[ \t]*/m).slice(1)
+  const bundleRows = patch.split(/^[ \t]*-[ \t]+id:[ \t]*/m).slice(1)
   const rowName = row => /^[ \t]+name:[ \t]*(['"]?)([^'"\s]+)\1[ \t]*$/m.exec(row)?.[2]
   const hostRow = bundleRows.find(row => rowName(row) === packageName)
   assert.ok(hostRow, 'Expected Antigravity Host plugin in the bundle patch')
@@ -85,6 +85,13 @@ async function checkExtracted() {
   assert.ok(toolConfig, 'Expected subagent tool config in its bundle entry')
   assert.match(toolConfig, /^[ \t]+provider:[ \t]*(['"]?)antigravity\1[ \t]*$/m)
   assert.match(toolConfig, /^[ \t]+toolName:[ \t]*(['"]?)antigravity_agent\1[ \t]*$/m)
+  const compactionRow = bundleRows.find(row => rowName(row) === '@deepseek-ai/dsh-compaction-basic')
+  assert.ok(compactionRow, 'Expected native compaction backend override in the bundle patch')
+  assert.match(compactionRow, /^[ \t]+disabled:[ \t]*false[ \t]*$/m)
+  assert.match(compactionRow, /^[ \t]+auto:[ \t]*true[ \t]*$/m)
+  const prunerRow = bundleRows.find(row => rowName(row) === '@deepseek-ai/dsh-compaction-tool-result-pruner')
+  assert.ok(prunerRow, 'Expected tool-result pruner override in the bundle patch')
+  assert.match(prunerRow, /^[ \t]+disabled:[ \t]*false[ \t]*$/m)
   assert.match(readFileSync(new URL(packedExport('/icon')), 'utf8'), /<svg[\s>]/)
   for (const locale of ['en', 'zh']) {
     const meta = JSON.parse(readFileSync(new URL(packedExport(`/locale/${locale}.json`)), 'utf8')).meta
