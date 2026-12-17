@@ -45,7 +45,7 @@ test('measures encoded text, image, tool, and attachment prompt blocks exactly',
     text('<assistant>'),
     text('[File missing.txt is unavailable to the Antigravity execution environment.]'),
     text('</assistant>'),
-    text('Respond to the latest user message. The surrounding role sections are conversation history.'),
+    text('Answer the latest user message. Role sections are history.'),
   ]
 
   assert.equal(measurePrompt(messages, attachments), promptBytes(expected))

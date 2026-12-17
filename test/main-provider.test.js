@@ -867,6 +867,10 @@ test('reuse sends only new user messages and re-arms the same MCP bridge until a
   assert.equal(endpoints.length, 1)
   assert.equal(peers[0], peers[1])
   assert.match(prompts[0], /Answer briefly\./)
+  assert.match(prompts[0], /Use the dsh[0-9a-f]{8} MCP server for tools\./)
+  assert.match(prompts[0], /Each step, make one MCP request: call one tool directly or dsh_batch with 2–8 independent calls and known arguments; use original unqualified tool names in batches\./)
+  assert.match(prompts[0], /Wait for results before dependent calls; DSH returns results next step\. Treat earlier calls and results as history\./)
+  assert.match(prompts[0], /Answer the latest user message\. Role sections are history\./)
   assert.match(prompts[1], /Repeat the word\./)
   assert.match(prompts[1], /Check with the tool\./)
   assert.doesNotMatch(prompts[1], /Answer briefly\.|heliotrope|prior reasoning|Noted\./)
@@ -993,7 +997,7 @@ test('an idle rebuild delegates excess history to DSH, then sends its checkpoint
   const bytes = Buffer.byteLength(cold.text)
   assert.ok(bytes <= 192_000, `agy would truncate this ${bytes}-byte prompt at 192000 bytes`)
   for (const required of [options.system, system.content[0].text, latest.content[1].text, reminder.content[0].text,
-    'Use the tools from the', 'Treat earlier tool calls and results as history.', 'Respond to the latest user message.']) {
+    'Use the dsh', 'Treat earlier calls and results as history.', 'Answer the latest user message.']) {
     assert.ok(cold.text.includes(required), `missing: ${required}`)
   }
   assert.deepEqual(cold.prompt.filter(block => block.type === 'image'), [{ type: 'image', mimeType: 'image/png', data: 'Kg==' }])

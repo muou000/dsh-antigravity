@@ -230,9 +230,9 @@ function encodePrompt(options, attachments, supportsImages, bridge, measureOnly 
   }
 
   if (bridge) {
-    addText(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`)
+    addText(`Use the ${bridge.server.name} MCP server for tools. Each step, make one MCP request: call one tool directly or ${bridge.batchName} with 2–8 independent calls and known arguments; use original unqualified tool names in batches. Wait for results before dependent calls; DSH returns results next step. Treat earlier calls and results as history.`)
   }
-  addText('Respond to the latest user message. The surrounding role sections are conversation history.')
+  addText('Answer the latest user message. Role sections are history.')
   return measureOnly ? measuredBytes : content
 }
 
