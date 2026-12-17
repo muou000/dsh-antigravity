@@ -10,7 +10,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { createNativeImages } from './native-images.js'
 import { imageRequest } from './image-request.js'
-import { checkPromptSize, promptBytes, REPLAY_TOO_LARGE } from './prompt-budget.js'
+import { checkPromptSize, promptBlockBytes, promptBytes, promptTextBytes, REPLAY_TOO_LARGE } from './prompt-budget.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
@@ -173,9 +173,17 @@ async function resolveMcpHandoff(pending, options, attachments, readImage) {
   pending.calls = undefined
 }
 
-function encodePrompt(options, attachments, supportsImages, bridge) {
-  const content = []
-  const addText = text => content.push(textBlock(text))
+function encodePrompt(options, attachments, supportsImages, bridge, measureOnly = false) {
+  const content = measureOnly ? undefined : []
+  let measuredBytes = 0
+  const addBlock = block => {
+    if (measureOnly) measuredBytes += promptBlockBytes(block)
+    else content.push(block)
+  }
+  const addText = text => {
+    if (measureOnly) measuredBytes += promptTextBytes(text)
+    else content.push(textBlock(text))
+  }
   if (typeof options.system === 'string' && options.system.length > 0) {
     addText(`<system>\n${options.system}\n</system>`)
   }
@@ -190,7 +198,9 @@ function encodePrompt(options, attachments, supportsImages, bridge) {
       if (!block || typeof block !== 'object') continue
       if (block.type === 'text' || block.type === 'reasoning') {
         const text = String(block.text ?? '')
-        content.push(fileResourceLink(text, attachments) ?? textBlock(text))
+        const resourceLink = fileResourceLink(text, attachments)
+        if (resourceLink) addBlock(resourceLink)
+        else addText(text)
       } else if (block.type === 'image') {
         const ref = block.attachment
         if (block.offloaded === true) {
@@ -203,9 +213,9 @@ function encodePrompt(options, attachments, supportsImages, bridge) {
           addText(`[Previously generated image: ${String(ref?.name ?? 'image')}]`)
           continue
         }
-        content.push({ type: 'image', attachment: ref })
+        addBlock({ type: 'image', attachment: ref })
       } else if (block.type === 'file') {
-        content.push(resourceLinkForFile(block.attachment, attachments))
+        addBlock(resourceLinkForFile(block.attachment, attachments))
       } else if (block.type === 'tool-call') {
         addText(`[tool call ${JSON.stringify(block.id)} ${JSON.stringify(block.name)}] ${String(block.arguments ?? '')}`)
       } else if (block.type === 'tool-addition') {
@@ -219,17 +229,15 @@ function encodePrompt(options, attachments, supportsImages, bridge) {
     addText(`</${role}>`)
   }
 
-  const instructions = []
   if (bridge) {
-    instructions.push(textBlock(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`))
+    addText(`Use the tools from the ${bridge.server.name} MCP server for tool actions in this conversation. Make one MCP request per step: call a single tool directly, or use ${bridge.batchName} for 2–8 independent calls with known arguments. Use the original unqualified tool names inside the batch. DSH will provide each result on the next step. Wait for a result before making any call that depends on it. Treat earlier tool calls and results as history.`)
   }
-  instructions.push(textBlock('Respond to the latest user message. The surrounding role sections are conversation history.'))
-  content.push(...instructions)
-  return content
+  addText('Respond to the latest user message. The surrounding role sections are conversation history.')
+  return measureOnly ? measuredBytes : content
 }
 
 export function measurePrompt(messages, attachments) {
-  return promptBytes(encodePrompt({ messages }, attachments, true))
+  return encodePrompt({ messages }, attachments, true, undefined, true)
 }
 
 async function promptContent(options, attachments, supportsImages, imageTarget, bridge) {

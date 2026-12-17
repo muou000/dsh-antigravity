@@ -8,12 +8,18 @@ export const REPLAY_TOO_LARGE = 'ANTIGRAVITY_REPLAY_TOO_LARGE'
 
 export function promptBytes(blocks) {
   let bytes = 0
-  for (const block of blocks) {
-    if (block.type === 'image') bytes += 512
-    else if (block.type === 'resource_link') bytes += 512 + Buffer.byteLength(block.uri) + Buffer.byteLength(block.name)
-    else bytes += Buffer.byteLength(block.text) + 1
-  }
+  for (const block of blocks) bytes += promptBlockBytes(block)
   return bytes
+}
+
+export function promptTextBytes(text) {
+  return Buffer.byteLength(String(text ?? '')) + 1
+}
+
+export function promptBlockBytes(block) {
+  if (block.type === 'image') return 512
+  if (block.type === 'resource_link') return 512 + Buffer.byteLength(block.uri) + Buffer.byteLength(block.name)
+  return Buffer.byteLength(block.text) + 1
 }
 
 export function checkPromptSize(blocks, options) {
