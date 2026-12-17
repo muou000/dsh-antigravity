@@ -173,7 +173,7 @@ async function resolveMcpHandoff(pending, options, attachments, readImage) {
   pending.calls = undefined
 }
 
-function encodePrompt(options, attachments, supportsImages, bridge, measureOnly = false) {
+function encodePrompt(options, attachments, supportsImages, bridge, measureOnly = false, includeResponseInstruction = true) {
   const content = measureOnly ? undefined : []
   let measuredBytes = 0
   const addBlock = block => {
@@ -232,7 +232,7 @@ function encodePrompt(options, attachments, supportsImages, bridge, measureOnly 
   if (bridge) {
     addText(`Use the ${bridge.server.name} MCP server for tools. Each step, make one MCP request: call one tool directly or ${bridge.batchName} with 2–8 independent calls and known arguments; use original unqualified tool names in batches. Wait for results before dependent calls; DSH returns results next step. Treat earlier calls and results as history.`)
   }
-  addText('Answer the latest user message. Role sections are history.')
+  if (includeResponseInstruction) addText('Answer the latest user message. Role sections are history.')
   return measureOnly ? measuredBytes : content
 }
 
@@ -240,8 +240,8 @@ export function measurePrompt(messages, attachments) {
   return encodePrompt({ messages }, attachments, true, undefined, true)
 }
 
-async function promptContent(options, attachments, supportsImages, imageTarget, bridge) {
-  const content = encodePrompt(options, attachments, supportsImages, bridge)
+async function promptContent(options, attachments, supportsImages, imageTarget, bridge, includeResponseInstruction = true) {
+  const content = encodePrompt(options, attachments, supportsImages, bridge, false, includeResponseInstruction)
   checkPromptSize(content, options)
   for (const [i, block] of content.entries()) {
     if (block.type !== 'image') continue
@@ -900,12 +900,14 @@ class AntigravityAdapter extends LlmAdapter {
         // Retained sessions already have the system prompt, tool guidance and
         // committed prior turns. Encode only messages after the verified cursor.
         const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
+        const continuedInMemory = Boolean(call.start && !call.resumed)
         promptBlocks = imagePrompt ?? await promptContent(
           promptOptions,
           this.attachments,
           supportsImages,
           ref => this.imageRequestTarget(PROVIDER, selectedModel, ref),
-          call.start && !call.resumed ? undefined : bridge,
+          continuedInMemory ? undefined : bridge,
+          !continuedInMemory,
         )
       }
       if (cancelled || options.signal?.aborted) {

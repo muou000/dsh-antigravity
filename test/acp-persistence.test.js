@@ -139,6 +139,7 @@ test('after closing and reopening the adapter, resume the verified disk cursor w
   assert.notDeepEqual(opened[0].params.mcpServers, resumed.params.mcpServers)
   assert.deepEqual(f.requests.filter(r => r.worker === resumed.worker && r.method === 'session/set_config_option').map(r => r.params.value), [model, 'high'])
   assert.ok(f.lastText().includes(resumed.params.mcpServers[0].name))
+  assert.match(f.lastText(), /Answer the latest user message\. Role sections are history\./)
   assert.match(f.lastText(), /Repeat the word/)
   assert.doesNotMatch(f.lastText(), /private word|stable system/)
 })
@@ -196,6 +197,7 @@ for (const failure of ['missing session', 'unsupported capability']) test(`rebui
   assert.equal(f.prompts().length, 2)
   assert.notEqual(f.prompts()[0].params.sessionId, f.prompts()[1].params.sessionId)
   assert.match(f.lastText(), /private word/)
+  assert.match(f.lastText(), /Answer the latest user message\. Role sections are history\./)
 })
 
 test('independent SQLite handles atomically consume a cursor and reject late publishers', async t => {

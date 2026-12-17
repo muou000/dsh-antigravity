@@ -866,6 +866,11 @@ test('reuse sends only new user messages and re-arms the same MCP bridge until a
   const next = await turn(adapter, { ...options, tools: structuredClone(options.tools), messages: structuredClone(history) })
   assert.equal(endpoints.length, 1)
   assert.equal(peers[0], peers[1])
+  const responseInstruction = 'Answer the latest user message. Role sections are history.'
+  assert.equal(Buffer.byteLength(responseInstruction), 58)
+  assert.equal(Buffer.byteLength(responseInstruction) + 1, 59, 'the prompt budget includes the block separator')
+  assert.ok(prompts[0].includes(responseInstruction), 'new ACP sessions receive the response instruction')
+  assert.ok(!prompts[1].includes(responseInstruction), 'in-memory continuation reuses it from ACP history')
   assert.match(prompts[0], /Answer briefly\./)
   assert.match(prompts[0], /Use the dsh[0-9a-f]{8} MCP server for tools\./)
   assert.match(prompts[0], /Each step, make one MCP request: call one tool directly or dsh_batch with 2–8 independent calls and known arguments; use original unqualified tool names in batches\./)
