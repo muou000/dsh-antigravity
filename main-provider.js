@@ -433,7 +433,7 @@ function asLlmError(error, prefix = 'Antigravity ACP request failed') {
   return new LlmError(message, failureCode(error))
 }
 
-function finishFor(stopReason, cancelled, hasContent = false) {
+function finishFor(stopReason, cancelled, hasVisibleContent = false) {
   if (!ACP_STOP_REASONS.has(stopReason)) {
     throw new LlmError(`Antigravity ACP returned an invalid stop reason: ${String(stopReason)}`, 'INVALID_RESPONSE')
   }
@@ -446,7 +446,7 @@ function finishFor(stopReason, cancelled, hasContent = false) {
   if (stopReason === 'refusal') {
     return { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: 'Antigravity refused the request.' } }
   }
-  if (stopReason === 'end_turn' && !hasContent) {
+  if (['end_turn', 'max_turn_requests'].includes(stopReason) && !hasVisibleContent) {
     return { kind: 'error', failure: { code: 'EMPTY_RESPONSE', message: 'Antigravity ended the turn without returning content.' } }
   }
   if (stopReason === 'max_tokens') return { kind: 'max-tokens' }
@@ -976,7 +976,8 @@ class AntigravityAdapter extends LlmAdapter {
       let nextIndex = 0
       let activeText
       const answer = []
-      let hasContent = false
+      // Thought blocks are useful transcript content, but they do not answer the user.
+      let hasVisibleContent = false
       let imageCount = 0
       let response
       function endText() {
@@ -988,7 +989,7 @@ class AntigravityAdapter extends LlmAdapter {
       }
       function imageBlock(attachment) {
         imageCount++
-        hasContent = true
+        hasVisibleContent = true
         // No partial image exists: publish only the durable, completed block.
         return { type: 'block-end', index: nextIndex++, block: { type: 'image', attachment } }
       }
@@ -1041,7 +1042,7 @@ class AntigravityAdapter extends LlmAdapter {
               yield { type: 'block-start', index: activeText.index, blockType: type }
             }
             activeText.text += delta
-            hasContent = true
+            if (type === 'text') hasVisibleContent = true
             yield { type: `${type}-delta`, index: activeText.index, text: delta }
           }
         }
@@ -1076,7 +1077,7 @@ class AntigravityAdapter extends LlmAdapter {
         yield { type: 'block-end', index, block }
       }
       const finish = cancelled || options.signal?.aborted ? finishFor('cancelled', true)
-        : toolCalls ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false, hasContent)
+        : toolCalls ? { kind: 'tool-calls' } : finishFor(response?.stopReason, false, hasVisibleContent)
       if (description && finish.kind !== 'aborted' && response?.stopReason === 'end_turn' && !imageCount) {
         yield { type: 'finish', reason: { kind: 'error', failure: {
           code: 'IMAGE_NOT_GENERATED', message: 'Antigravity 没有返回可用图片。请检查所选模型和账号是否支持生图，然后重试。 No image was returned. Check model access and quota.',

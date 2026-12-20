@@ -829,7 +829,7 @@ test('an ACP timeout during DSH tool execution replays the recorded result once'
   assert.equal(await pendingCall, undefined, 'the expired bridge did not receive a late response')
 })
 
-test('a short non-text thought does not retire the reusable ACP session', { timeout: 10000 }, async t => {
+test('a short thought before visible text does not retire the reusable ACP session', { timeout: 10000 }, async t => {
   let prompts = 0
   let sessions = 0
   const adapter = registerFixture(t, {
@@ -839,11 +839,15 @@ test('a short non-text thought does not retire the reusable ACP session', { time
       peer.notify('session/update', { sessionId, update: {
         sessionUpdate: 'agent_thought_chunk', content: { type: 'reasoning', text: 'thinking briefly' },
       } })
+      peer.notify('session/update', { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ready' },
+      } })
       return { stopReason: 'end_turn' }
     },
   })
   const first = await Array.fromAsync(adapter.stream({ ...reuseOptions, messages: [firstUser] }))
   assert.ok(first.some(chunk => chunk.type === 'reasoning-delta' && chunk.text === 'thinking briefly'))
+  assert.ok(first.some(chunk => chunk.type === 'text-delta' && chunk.text === 'ready'))
   const assistant = settledAssistant(first)
   const second = await Array.fromAsync(adapter.stream({ ...reuseOptions, messages: [firstUser, assistant, followup] }))
   assert.equal(second.at(-1).reason.kind, 'stop')
@@ -1305,7 +1309,8 @@ for (const [label, stopReason, output, kind, code] of [
   ['usage only', 'end_turn', '', 'error', 'EMPTY_RESPONSE'],
   ['refusal with text', 'refusal', 'agent_message_chunk', 'error', 'CONTENT_REFUSED'],
   ['refusal without text', 'refusal', '', 'error', 'CONTENT_REFUSED'],
-  ['reasoning only', 'end_turn', 'agent_thought_chunk', 'stop'],
+  ['reasoning only', 'end_turn', 'agent_thought_chunk', 'error', 'EMPTY_RESPONSE'],
+  ['max turn requests without an answer', 'max_turn_requests', '', 'error', 'EMPTY_RESPONSE'],
   ['token limit', 'max_tokens', '', 'max-tokens'],
   ['ACP cancellation', 'cancelled', '', 'aborted', 'ABORTED'],
 ]) test(`classifies a completed ACP prompt: ${label}`, async t => {
