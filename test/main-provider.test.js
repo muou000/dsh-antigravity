@@ -675,6 +675,15 @@ function registerFixture(t, hooks, attachments) {
   return adapter
 }
 
+test('does not retry Antigravity reasoning-only completions as transient failures', t => {
+  const adapter = registerFixture(t, {})
+  const policy = adapter.providerRetryPolicy('antigravity')
+  assert.equal(policy.mode, 'normal')
+  assert.equal(policy.maxRetries, 5)
+  assert.deepEqual(policy.retryableCodes, ['INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+  assert.ok(!policy.retryableCodes.includes('EMPTY_RESPONSE'))
+})
+
 function mcpPost(server, method, params, id = 1) {
   return fetch(server.url, {
     method: 'POST',

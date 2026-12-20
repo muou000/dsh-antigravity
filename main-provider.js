@@ -16,7 +16,7 @@ import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
 import { openToolBridge } from './tool-bridge.js'
 import { ConversationPool, checkpoint, continuationStart, conversationRoute } from './acp-reuse.js'
 import { profileCursorStore } from './acp-persistence.js'
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import {
   findModelOption,
   findReasoningOption,
@@ -32,6 +32,13 @@ const clientInfo = { name: 'dsh-antigravity', version: manifest.version }
 const PROVIDER = 'antigravity'
 const DEFAULT_MODEL = 'gemini-4-neon-high'
 const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'])
+// A reasoning-only ACP completion is a terminal provider failure, not a transient
+// transport failure. DSH's normal default retries EMPTY_RESPONSE, which causes an
+// Antigravity model that repeatedly emits only thoughts to loop through the same
+// prompt five times. Keep retries for genuinely transient request failures.
+const ANTIGRAVITY_RETRYABLE_CODES = Object.freeze([
+  'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT',
+])
 const REQUEST_TIMEOUT_MS = 180_000
 const SHUTDOWN_GRACE_MS = 5_000
 const CLOSE_TIMEOUT_MS = 10_000
@@ -661,6 +668,13 @@ class AntigravityAdapter extends LlmAdapter {
 
   providerInfo(provider) {
     return { id: provider, name: 'Antigravity' }
+  }
+
+  providerRetryPolicy() {
+    return resolveRetryPolicy({
+      mode: 'normal',
+      retryableCodes: ANTIGRAVITY_RETRYABLE_CODES,
+    }, 'llm: provider "antigravity" retryPolicy')
   }
 
   observeContextWindow(state, modelId, size) {
