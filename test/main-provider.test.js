@@ -777,6 +777,26 @@ async function turn(adapter, options = {}) {
   return chunks
 }
 
+test('recovers a visible answer after an ACP reasoning-only completion', async t => {
+  let prompts = 0
+  const adapter = registerFixture(t, {
+    onPrompt({ sessionId }, peer) {
+      prompts++
+      if (prompts === 1) {
+        peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'reasoning', text: 'planning only' } } })
+        return { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 1 } }
+      }
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Visible recovery answer.' } } })
+      return { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 2 } }
+    },
+  })
+  const chunks = await turn(adapter)
+  assert.equal(prompts, 2)
+  assert.ok(chunks.some(chunk => chunk.type === 'reasoning-delta' && chunk.text === 'planning only'))
+  assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'Visible recovery answer.'))
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
 const reuseModel = 'gemini-4-neon'
 const reuseUser = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
 const firstUser = reuseUser('u1', 'Remember the word heliotrope.')

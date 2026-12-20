@@ -39,6 +39,7 @@ const ACP_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests',
 const ANTIGRAVITY_RETRYABLE_CODES = Object.freeze([
   'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT',
 ])
+const VISIBLE_RESPONSE_RECOVERY_PROMPT = 'Continue the previous user request now. Return a visible final answer, not reasoning or a plan by itself. If a tool is needed, call it; otherwise answer directly.'
 const REQUEST_TIMEOUT_MS = 180_000
 const SHUTDOWN_GRACE_MS = 5_000
 const CLOSE_TIMEOUT_MS = 10_000
@@ -1006,6 +1007,7 @@ class AntigravityAdapter extends LlmAdapter {
       let hasVisibleContent = false
       let imageCount = 0
       let response
+      let visibleResponseRecovery = false
       function endText() {
         const { index, type, text } = activeText
         activeText = undefined
@@ -1047,6 +1049,15 @@ class AntigravityAdapter extends LlmAdapter {
         }
         if (item.kind === 'error') throw item.error
         if (item.kind === 'response') {
+          const stopReason = item.result?.stopReason
+          if (!toolCalls && !hasVisibleContent && imageCount === 0 && !visibleResponseRecovery &&
+              ['end_turn', 'max_turn_requests'].includes(stopReason)) {
+            visibleResponseRecovery = true
+            if (activeText) yield endText()
+            if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
+            pendingPrompt = startPrompt(resource, [textBlock(VISIBLE_RESPONSE_RECOVERY_PROMPT)], updates, this.conversations, key)
+            continue
+          }
           response = item.result
           break
         }
