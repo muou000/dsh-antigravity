@@ -22,6 +22,9 @@ const workspace = resolve('delegated-workspace')
 const text = value => ({ type: 'text', text: value })
 const endTurn = { stopReason: 'end_turn' }
 const authError = { code: -32000, message: 'Authentication required. Synthetic private marker.', data: { token: 'synthetic-secret' } }
+const normalizedAgyArgs = argv => argv.filter((arg, index) => arg !== '--include-default-customizations=false' &&
+  (argv[index - 1] !== '--gemini-dir')).filter((arg, index, args) => arg !== '--gemini-dir' &&
+  args[index - 1] !== '--gemini-dir')
 
 // Run the actual ACP client over a fake, newline-delimited stdio process. Each
 // spawn gets an independent peer, so session and process reuse are observable.
@@ -220,7 +223,7 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
   assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })
-  assert.deepEqual(f.agy.launches.map(({ argv }) => argv), [['agy', 'acp']])
+  assert.deepEqual(f.agy.launches.map(({ argv }) => normalizedAgyArgs(argv)), [['agy', 'acp']])
   assert.deepEqual(messages(discovery, 'session/new').map(message => message.params), [{ cwd: process.cwd(), mcpServers: [] }])
   assert.equal(prompt(discovery).length, 0)
   await f.unload()
@@ -600,6 +603,6 @@ test('model discovery prefers ACP and falls back to CLI after ACP auth fails', a
   adapter.refreshCatalog()
   assert.deepEqual(await adapter.settingsModels(), expectedCatalog)
   assert.equal(adapter.catalogSource, 'acp')
-  assert.deepEqual(f.launches.map(({ argv }) => argv), [['agy', 'acp'], ['agy', 'models'], ['agy', 'acp']])
+  assert.deepEqual(f.launches.map(({ argv }) => normalizedAgyArgs(argv)), [['agy', 'acp'], ['agy', 'models'], ['agy', 'acp']])
   assert.ok(f.processes.every(proc => proc.exited && prompt(proc).length === 0))
 })

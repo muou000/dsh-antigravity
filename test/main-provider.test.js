@@ -83,11 +83,15 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
       const args = options.argv.slice(2)
       assert.deepEqual(options.argv.slice(0, 2), ['agy', 'acp'])
       const imageMode = args.includes('--agent')
+      const geminiDirIndex = args.indexOf('--gemini-dir')
+      assert.ok(geminiDirIndex >= 0)
+      assert.equal(typeof args[geminiDirIndex + 1], 'string')
+      const flags = args.filter((_, index) => index !== geminiDirIndex && index !== geminiDirIndex + 1)
       if (imageMode) {
-        assert.deepEqual(args, ['--agent', 'image-generator', '--include-default-customizations=false'])
+        assert.deepEqual(flags, ['--agent', 'image-generator', '--include-default-customizations=false'])
       } else {
-        assert.equal(new Set(args).size, args.length)
-        assert.ok(args.every(arg => ['--sandbox', '--process-per-session', '--include-default-customizations=false'].includes(arg)))
+        assert.equal(new Set(flags).size, flags.length)
+        assert.ok(flags.every(arg => ['--sandbox', '--process-per-session', '--include-default-customizations=false'].includes(arg)))
       }
       const stdout = new PassThrough()
       const stderr = Readable.from([])
@@ -136,10 +140,12 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
             authMethods: [],
           }
         } else if (message.method === 'session/new') {
+          const geminiDirIndex = args.indexOf('--gemini-dir')
+          const flags = args.filter((_, index) => index !== geminiDirIndex && index !== geminiDirIndex + 1)
           if (message.params.mcpServers.length) {
-            assert.deepEqual([...args].sort(), ['--include-default-customizations=false', '--process-per-session', '--sandbox'])
-          } else {
-            assert.ok(!args.includes('--process-per-session'))
+            assert.deepEqual([...flags].sort(), ['--include-default-customizations=false', '--process-per-session', '--sandbox'])
+        } else {
+            assert.ok(!flags.includes('--process-per-session'))
           }
           if (onSessionNew) await onSessionNew(message.params, peer)
           result = { sessionId, configOptions: configOptions('gemini-4-neon') }

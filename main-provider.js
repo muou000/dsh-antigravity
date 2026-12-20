@@ -315,8 +315,11 @@ async function withCatalogSession(subprocess, cwd, signal, inspect, onCapabiliti
   let sessionId
   let closeSupported = false
   let updatedConfigOptions
+  const geminiDir = await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-gemini-'))
   try {
-    const spawned = await startAcpClient(subprocess, { cwd, clientInfo, signal })
+    const spawned = await startAcpClient(subprocess, {
+      cwd, signal, clientInfo, args: ['--include-default-customizations=false', '--gemini-dir', geminiDir],
+    })
     client = spawned.client
     const { initialized } = spawned
     client.onUpdate = params => {
@@ -357,6 +360,7 @@ async function withCatalogSession(subprocess, cwd, signal, inspect, onCapabiliti
       try { await client.request('session/close', { sessionId }, { timeoutMs: CLOSE_TIMEOUT_MS }) } catch {}
     }
     await client?.close()
+    await rm(geminiDir, { recursive: true, force: true })
   }
 }
 
@@ -559,6 +563,8 @@ function parkHandoff(resource, signal, pool, key) {
 
 async function closeConversation(resource) {
   const { client, sessionId, closeSupported, bridge } = resource
+  const geminiDir = resource.geminiDir
+  resource.geminiDir = undefined
   const pendingPrompt = resource.pendingPrompt
   let clean = false
   if (pendingPrompt) {
@@ -584,6 +590,7 @@ async function closeConversation(resource) {
     }
     await client.close()
   }
+  if (geminiDir) await rm(geminiDir, { recursive: true, force: true })
   return clean
 }
 
@@ -716,8 +723,10 @@ class AntigravityAdapter extends LlmAdapter {
     // DSH supplies the tool surface through its MCP bridge. Disable agy's default
     // customizations for tool-enabled chats so bundled MCP/terminal tools cannot
     // conflict with the bridge or trigger an unrelated permission request.
+    const geminiDir = resource.geminiDir ??= await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-gemini-'))
     const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false']
       : ['--sandbox', ...(options.tools?.length ? ['--process-per-session', '--include-default-customizations=false'] : [])]
+    args.push('--gemini-dir', geminiDir)
     const { client, initialized } = await startAcpClient(this.subprocess, {
       cwd, signal: resource.controller.signal, args, clientInfo,
     })
