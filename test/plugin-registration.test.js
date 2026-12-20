@@ -140,6 +140,7 @@ const catalogProcess = fixture => fixture.processes.find(proc => !proc.options.a
 function host({ subprocess, attachments, failRemoteRegistration = false }) {
   const registrations = new Map()
   const listeners = new Map()
+  const provided = new Map()
   const events = []
   const ctx = {
     subprocess, attachments,
@@ -148,6 +149,10 @@ function host({ subprocess, attachments, failRemoteRegistration = false }) {
       callbacks.push(listener)
       listeners.set(name, callbacks)
       return () => listeners.set(name, callbacks.filter(callback => callback !== listener))
+    },
+    provide(name, value) {
+      provided.set(name, value)
+      return () => { if (provided.get(name) === value) provided.delete(name) }
     },
     fiber: { entry: { options: { id: 'llm-antigravity' } } },
     plugin(service) {
@@ -173,7 +178,7 @@ function host({ subprocess, attachments, failRemoteRegistration = false }) {
       },
     },
   }
-  return { ctx, events, registrations, emit(name) { for (const listener of listeners.get(name) ?? []) listener() } }
+  return { ctx, events, registrations, provided, emit(name) { for (const listener of listeners.get(name) ?? []) listener() } }
 }
 
 function mounted(t, options = {}) {
@@ -211,7 +216,7 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   await discovery.done
   assert.equal(name, 'llm-antigravity')
   assert.deepEqual(inject, ['llm', 'subagents', 'subprocess', 'attachments', 'sessions'])
-  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels'])
+  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels', 'priceMultiplier'])
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
   assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })
@@ -221,6 +226,34 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   await f.unload()
   assert.equal(f.registrations.size, 0)
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote', 'unregister:antigravity', 'unregister:llm'])
+})
+
+test('publishes a live provider price multiplier capability with a safe default', async t => {
+  let multiplier = 2.5
+  const agy = fakeAgy()
+  const registration = host({ subprocess: agy.subprocess })
+  const unload = apply(registration.ctx, { priceMultiplier: { get: () => multiplier } })
+  t.after(async () => { if (registration.provided.has('antigravityRoutingCapabilities')) await unload() })
+  const capability = registration.provided.get('antigravityRoutingCapabilities')
+  assert.deepEqual({ ...capability }, { tools: true, priceMultiplier: 2.5 })
+  multiplier = 0.125001
+  registration.emit('loader/volatile-update')
+  assert.equal(capability.priceMultiplier, 0.125001)
+  multiplier = -1
+  assert.equal(capability.priceMultiplier, 1)
+  await unload()
+  assert.equal(registration.provided.has('antigravityRoutingCapabilities'), false)
+})
+
+test('validates the configured multiplier range and precision', () => {
+  const valueOf = config => config.priceMultiplier.get()
+  assert.equal(valueOf(Config({})), 1)
+  assert.equal(valueOf(Config({ priceMultiplier: 0 })), 0)
+  assert.equal(valueOf(Config({ priceMultiplier: 1000 })), 1000)
+  assert.equal(valueOf(Config({ priceMultiplier: 1.000001 })), 1.000001)
+  for (const value of [-0.000001, 1000.000001, 1.0000001, Infinity, NaN]) {
+    assert.throws(() => Config({ priceMultiplier: value }))
+  }
 })
 
 test('apply unregisters the subagent if Remote installation fails', () => {
