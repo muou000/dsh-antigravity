@@ -454,7 +454,7 @@ function finishFor(stopReason, cancelled, hasContent = false) {
 }
 
 function updateText(update) {
-  return update?.content?.type === 'text' ? String(update.content.text ?? '') : ''
+  return typeof update?.content?.text === 'string' ? update.content.text : ''
 }
 
 // Aborting a waiter must leave the shared discovery running for other calls.
@@ -504,7 +504,12 @@ function changesSession(resource, update, idle = false) {
     const selection = configSelection(update.configOptions ?? update.config_options)
     return !selection || selection !== resource.selection
   }
-  if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') return idle || update.content?.type !== 'text'
+  if (kind === 'agent_thought_chunk') {
+    // Thought chunks can arrive just after session/prompt resolves. They are
+    // informational transcript content, not evidence that the reusable session changed.
+    return typeof update.content?.text !== 'string'
+  }
+  if (kind === 'agent_message_chunk') return idle || typeof update.content?.text !== 'string'
   return !['usage_update', 'available_commands_update', 'session_info_update'].includes(kind)
 }
 

@@ -829,6 +829,27 @@ test('an ACP timeout during DSH tool execution replays the recorded result once'
   assert.equal(await pendingCall, undefined, 'the expired bridge did not receive a late response')
 })
 
+test('a short non-text thought does not retire the reusable ACP session', { timeout: 10000 }, async t => {
+  let prompts = 0
+  let sessions = 0
+  const adapter = registerFixture(t, {
+    onSessionNew() { sessions++ },
+    onPrompt({ sessionId }, peer) {
+      prompts++
+      peer.notify('session/update', { sessionId, update: {
+        sessionUpdate: 'agent_thought_chunk', content: { type: 'reasoning', text: 'thinking briefly' },
+      } })
+      return { stopReason: 'end_turn' }
+    },
+  })
+  const first = await Array.fromAsync(adapter.stream({ ...reuseOptions, messages: [firstUser] }))
+  assert.ok(first.some(chunk => chunk.type === 'reasoning-delta' && chunk.text === 'thinking briefly'))
+  const assistant = settledAssistant(first)
+  const second = await Array.fromAsync(adapter.stream({ ...reuseOptions, messages: [firstUser, assistant, followup] }))
+  assert.equal(second.at(-1).reason.kind, 'stop')
+  assert.equal(sessions, 2)
+})
+
 test('reuse sends only new user messages and re-arms the same MCP bridge until actual tool handoff', { timeout: 10000 }, async t => {
   const endpoints = []
   const prompts = []
