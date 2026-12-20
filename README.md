@@ -44,6 +44,10 @@ Windows 上的 WSL 共享工作区由 Windows 版 `agy` 提供模型服务。插
 - 主对话和子代理都会在启动生图前检查完整描述（含生成指令）的 180,000 字节 UTF-8 预算。超限时请缩短描述。
 - 重新登录时清除上一账号的模型列表和额度显示。若设置读取失败，可点击刷新模型，同时重试模型和子代理开关。
 
+## 2.2.16 升级说明
+
+工具启用时关闭 Antigravity CLI 的默认 customizations，让模型只使用 DSH 提供的 MCP bridge。这样可以避免内置 MCP 工具命名冲突和无关的终端权限请求导致模型只输出 reasoning 后连续重试。
+
 ## 2.2.15 升级说明
 
 修复 ACP 只返回 `agent_thought_chunk` 时被当作正常答复的问题。思考内容仍会保留在流式记录中，但 `end_turn` 或 `max_turn_requests` 只有在收到可见文本或图片时才会成功；思考-only 响应返回 `EMPTY_RESPONSE`，由 DSH 的重试策略处理。

@@ -713,8 +713,11 @@ class AntigravityAdapter extends LlmAdapter {
   }
 
   async openConversation(resource, options, cwd, model, catalogModel, description, onUpdate, resumeId) {
+    // DSH supplies the tool surface through its MCP bridge. Disable agy's default
+    // customizations for tool-enabled chats so bundled MCP/terminal tools cannot
+    // conflict with the bridge or trigger an unrelated permission request.
     const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false']
-      : ['--sandbox', ...(options.tools?.length ? ['--process-per-session'] : [])]
+      : ['--sandbox', ...(options.tools?.length ? ['--process-per-session', '--include-default-customizations=false'] : [])]
     const { client, initialized } = await startAcpClient(this.subprocess, {
       cwd, signal: resource.controller.signal, args, clientInfo,
     })

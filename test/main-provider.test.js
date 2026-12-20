@@ -87,7 +87,7 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
         assert.deepEqual(args, ['--agent', 'image-generator', '--include-default-customizations=false'])
       } else {
         assert.equal(new Set(args).size, args.length)
-        assert.ok(args.every(arg => ['--sandbox', '--process-per-session'].includes(arg)))
+        assert.ok(args.every(arg => ['--sandbox', '--process-per-session', '--include-default-customizations=false'].includes(arg)))
       }
       const stdout = new PassThrough()
       const stderr = Readable.from([])
@@ -137,7 +137,7 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
           }
         } else if (message.method === 'session/new') {
           if (message.params.mcpServers.length) {
-            assert.deepEqual([...args].sort(), ['--process-per-session', '--sandbox'])
+            assert.deepEqual([...args].sort(), ['--include-default-customizations=false', '--process-per-session', '--sandbox'])
           } else {
             assert.ok(!args.includes('--process-per-session'))
           }
