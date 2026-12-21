@@ -79,6 +79,12 @@ export async function openToolBridge(tools, onCalls) {
     canonicalNames.set(canonical, canonical)
     canonicalNames.set(`${serverName}/${tool.name}`, canonical)
   }
+  function canonicalAcpToolCall(toolCall) {
+    const input = toolCall?.structuredInput ?? toolCall?.structured_input ?? toolCall?.rawInput ?? toolCall?.args
+    if (toolCall?.name !== 'call_mcp_tool' && toolCall?.name !== 'mcp_call_tool') return undefined
+    if (!isObject(input) || input.ServerName !== serverName || typeof input.ToolName !== 'string') return undefined
+    return names.has(input.ToolName) || input.ToolName === batchName ? canonicalNames.get(`${serverName}/${input.ToolName}`) : undefined
+  }
 
   async function handle(req, res) {
     if (req.url !== '/mcp') return reply(res, 404)
@@ -173,6 +179,7 @@ export async function openToolBridge(tools, onCalls) {
     get listed() { return listed },
     ownsToolName(name) { return canonicalNames.has(name) },
     canonicalToolName(name) { return canonicalNames.get(name) },
+    canonicalAcpToolCall,
     arm(callback = onCalls) { handoff = callback },
     disarm() { handoff = undefined },
     respond(result) {

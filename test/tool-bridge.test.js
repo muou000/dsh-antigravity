@@ -70,6 +70,11 @@ test('accepts both ACP qualified tool-name spellings without widening the allowl
   assert.equal(bridge.canonicalToolName(`${bridge.server.name}/${tool.name}`), canonical)
   assert.equal(bridge.ownsToolName(`${bridge.server.name}/missing`), false)
   assert.equal(bridge.canonicalToolName(`${bridge.server.name}/missing`), undefined)
+  assert.equal(bridge.canonicalAcpToolCall({ name: 'call_mcp_tool', args: { ServerName: bridge.server.name, ToolName: tool.name } }), canonical)
+  assert.equal(bridge.canonicalAcpToolCall({ name: 'call_mcp_tool', rawInput: { ServerName: bridge.server.name, ToolName: bridge.batchName } }), `mcp_${bridge.server.name}_${bridge.batchName}`)
+  assert.equal(bridge.canonicalAcpToolCall({ name: 'call_mcp_tool', args: { ServerName: 'other', ToolName: tool.name } }), undefined)
+  assert.equal(bridge.canonicalAcpToolCall({ name: 'call_mcp_tool', args: { ServerName: bridge.server.name, ToolName: 'shell' } }), undefined)
+  assert.equal(bridge.canonicalAcpToolCall({ name: 'shell', args: { ServerName: bridge.server.name, ToolName: tool.name } }), undefined)
 })
 
 test('only the first armed, allowlisted call with object arguments reaches DSH', { timeout: 5000 }, async t => {

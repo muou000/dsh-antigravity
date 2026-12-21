@@ -777,7 +777,7 @@ async function turn(adapter, options = {}) {
   return chunks
 }
 
-test('recovers a visible answer after an ACP reasoning-only completion', async t => {
+test('returns EMPTY_RESPONSE without a duplicate request after reasoning-only completion', async t => {
   let prompts = 0
   const adapter = registerFixture(t, {
     onPrompt({ sessionId }, peer) {
@@ -791,10 +791,10 @@ test('recovers a visible answer after an ACP reasoning-only completion', async t
     },
   })
   const chunks = await turn(adapter)
-  assert.equal(prompts, 2)
+  assert.equal(prompts, 1)
   assert.ok(chunks.some(chunk => chunk.type === 'reasoning-delta' && chunk.text === 'planning only'))
-  assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'Visible recovery answer.'))
-  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(chunks.some(chunk => chunk.type === 'text-delta'), false)
+  assert.equal(chunks.at(-1).reason.failure.code, 'EMPTY_RESPONSE')
 })
 
 const reuseModel = 'gemini-4-neon'
@@ -1234,7 +1234,7 @@ test('opens no MCP server for catalog discovery or a turn without tools', async 
   assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
 })
 
-test('a qualified MCP tool gets one native DSH call, and its result or error reaches the next turn', async t => {
+test('an agy 1.6 wrapped MCP permission dispatches one native DSH call, and its result reaches the next turn', async t => {
   const catalogs = []
   const prompts = []
   const cancelled = []
@@ -1252,13 +1252,14 @@ test('a qualified MCP tool gets one native DSH call, and its result or error rea
     async onPrompt({ sessionId, prompt }, peer) {
       prompts.push(prompt.map(block => block.text).join('\n'))
       if (prompts.length > 1) return
-      const name = `${endpoint.name}/${marker.name}`
+      const name = 'call_mcp_tool'
       const options = [
         { optionId: 'persist', kind: 'allow_always', name: 'Always allow' },
         { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
         { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
       ]
-      const toolCall = { sessionUpdate: 'tool_call_update', toolCallId: 'acp-id', name, args: {}, status: 'pending', kind: 'other', title: `Run ${name}`, rawInput: { toolSummary: 'Read marker' } }
+      const mcpInput = { ServerName: endpoint.name, ToolName: marker.name, Arguments: { position: 7 } }
+      const toolCall = { sessionUpdate: 'tool_call', toolCallId: 'acp-id', name, args: mcpInput, status: 'pending', kind: 'other', title: `Run ${endpoint.name}/${marker.name}`, rawInput: mcpInput }
       peer.notify('session/update', { sessionId, update: toolCall })
       const permission = async (overrides = {}) => (await peer.request('session/request_permission', { sessionId, toolCall, options, ...overrides })).outcome
       for (const invalid of [
