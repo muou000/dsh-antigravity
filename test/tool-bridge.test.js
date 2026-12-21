@@ -61,6 +61,17 @@ test('isolates requests by token and refuses cross-origin access', async t => {
   assert.equal(a.listed || b.listed, false)
 })
 
+test('accepts both ACP qualified tool-name spellings without widening the allowlist', async t => {
+  const bridge = await fixture(t)
+  const canonical = `mcp_${bridge.server.name}_${tool.name}`
+  assert.equal(bridge.ownsToolName(canonical), true)
+  assert.equal(bridge.ownsToolName(`${bridge.server.name}/${tool.name}`), true)
+  assert.equal(bridge.canonicalToolName(canonical), canonical)
+  assert.equal(bridge.canonicalToolName(`${bridge.server.name}/${tool.name}`), canonical)
+  assert.equal(bridge.ownsToolName(`${bridge.server.name}/missing`), false)
+  assert.equal(bridge.canonicalToolName(`${bridge.server.name}/missing`), undefined)
+})
+
 test('only the first armed, allowlisted call with object arguments reaches DSH', { timeout: 5000 }, async t => {
   const received = []
   let signalCall

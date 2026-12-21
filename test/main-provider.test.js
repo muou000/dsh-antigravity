@@ -1252,13 +1252,14 @@ test('a qualified MCP tool gets one native DSH call, and its result or error rea
     async onPrompt({ sessionId, prompt }, peer) {
       prompts.push(prompt.map(block => block.text).join('\n'))
       if (prompts.length > 1) return
-      const name = `mcp_${endpoint.name}_${marker.name}`
+      const name = `${endpoint.name}/${marker.name}`
       const options = [
         { optionId: 'persist', kind: 'allow_always', name: 'Always allow' },
         { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
         { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
       ]
       const toolCall = { sessionUpdate: 'tool_call_update', toolCallId: 'acp-id', name, args: {}, status: 'pending', kind: 'other', title: `Run ${name}`, rawInput: { toolSummary: 'Read marker' } }
+      peer.notify('session/update', { sessionId, update: toolCall })
       const permission = async (overrides = {}) => (await peer.request('session/request_permission', { sessionId, toolCall, options, ...overrides })).outcome
       for (const invalid of [
         { sessionId: 'different-session' },

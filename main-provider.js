@@ -503,9 +503,10 @@ function changesSession(resource, update, idle = false) {
   if (kind === 'tool_call_update') {
     const name = update.name ?? update.toolCall?.name
     if (resource.bridge?.ownsToolName?.(name)) {
-      if (!resource.completedToolNames?.has(name)) {
+      const canonicalName = resource.bridge.canonicalToolName?.(name) ?? name
+      if (!resource.completedToolNames?.has(canonicalName)) {
         resource.pendingToolNames ??= new Set()
-        resource.pendingToolNames.add(name)
+        resource.pendingToolNames.add(canonicalName)
       }
       return false
     }

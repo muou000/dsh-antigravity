@@ -69,7 +69,16 @@ export async function openToolBridge(tools, onCalls) {
   let listed = false
   let closing
   let url
-  const qualifiedNames = new Set(declarations.map(tool => `mcp_${serverName}_${tool.name}`))
+  // ACP 1.6.x uses both the legacy `mcp_<server>_<tool>` spelling and
+  // the newer `<server>/<tool>` spelling for permission/update names.
+  // Keep one canonical form internally so either wire spelling follows the
+  // same allowlist and does not invalidate retained-session handoffs.
+  const canonicalNames = new Map()
+  for (const tool of declarations) {
+    const canonical = `mcp_${serverName}_${tool.name}`
+    canonicalNames.set(canonical, canonical)
+    canonicalNames.set(`${serverName}/${tool.name}`, canonical)
+  }
 
   async function handle(req, res) {
     if (req.url !== '/mcp') return reply(res, 404)
@@ -162,7 +171,8 @@ export async function openToolBridge(tools, onCalls) {
     server: { type: 'http', name: serverName, url: url.href, headers: [{ name: 'Authorization', value: authorization }] },
     batchName,
     get listed() { return listed },
-    ownsToolName(name) { return qualifiedNames.has(name) },
+    ownsToolName(name) { return canonicalNames.has(name) },
+    canonicalToolName(name) { return canonicalNames.get(name) },
     arm(callback = onCalls) { handoff = callback },
     disarm() { handoff = undefined },
     respond(result) {
