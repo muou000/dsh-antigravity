@@ -219,7 +219,9 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   await discovery.done
   assert.equal(name, 'llm-antigravity')
   assert.deepEqual(inject, ['llm', 'subagents', 'subprocess', 'attachments', 'sessions'])
-  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels', 'priceMultiplier'])
+  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels', 'persistNativeSessions', 'priceMultiplier'])
+  assert.equal(Config({}).persistNativeSessions, true)
+  assert.equal(Config({ persistNativeSessions: false }).persistNativeSessions, false)
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
   assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })

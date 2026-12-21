@@ -13,7 +13,9 @@ import { imageRequest } from './image-request.js'
 import { checkPromptSize, promptBlockBytes, promptBytes, promptTextBytes, REPLAY_TOO_LARGE } from './prompt-budget.js'
 import { createImageOutput } from './image-output.js'
 import { contextOf, createUsageReader, settleToolPrompt } from './usage.js'
-import { openToolBridge } from './tool-bridge.js'
+import { toolInstructions } from './tool-bridge.js'
+import { historyReader } from './history-handoff.js'
+import { startChatSession } from './acp-session.js'
 import { ConversationPool, checkpoint, continuationStart, conversationRoute } from './acp-reuse.js'
 import { profileCursorStore } from './acp-persistence.js'
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
@@ -236,15 +238,13 @@ function encodePrompt(options, attachments, supportsImages, bridge, measureOnly 
     addText(`</${role}>`)
   }
 
-  if (bridge) {
-    addText(`Use the ${bridge.server.name} MCP server for tools. Each step, make one MCP request: call one tool directly or ${bridge.batchName} with 2–8 independent calls and known arguments; use original unqualified tool names in batches. Wait for results before dependent calls; DSH returns results next step. Treat earlier calls and results as history.`)
-  }
+  if (bridge || (measureOnly && options.tools?.length)) addText(toolInstructions(options.tools, bridge))
   if (includeResponseInstruction) addText('Answer the latest user message. Role sections are history.')
   return measureOnly ? measuredBytes : content
 }
 
-export function measurePrompt(messages, attachments) {
-  return encodePrompt({ messages }, attachments, true, undefined, true)
+export function measurePrompt(messages, attachments, tools) {
+  return encodePrompt({ messages, tools }, attachments, true, undefined, true)
 }
 
 async function promptContent(options, attachments, supportsImages, imageTarget, bridge, includeResponseInstruction = true) {
@@ -497,19 +497,34 @@ function configSelection(options, overrides = {}) {
   return createHash('sha256').update(JSON.stringify(selection)).digest('hex')
 }
 
+// ACP reports tool status as deltas. Associate them only with an identified
+// call in this prompt, not every prior invocation of the same tool. The HTTP
+// bridge is still the only source of executable DSH calls.
+function observeTool(pending, update, delta = false) {
+  if (!pending?.bridge) return false
+  const { bridge, toolsById } = pending
+  const call = update.toolCall ?? update
+  const id = call.toolCallId ?? update.toolCallId
+  const name = bridge.canonicalToolName(call.name) ?? bridge.canonicalAcpToolCall(call)
+  const known = toolsById.get(id)
+  if (!name) {
+    // Never let a cached ID override contradictory input or grant permission.
+    return delta && Boolean(known) && (call.name == null || call.name === known.wireName) && call.args == null &&
+      call.rawInput == null && call.structuredInput == null && call.structured_input == null
+  }
+  if (known) return known.name === name
+  if (typeof id === 'string' && id) toolsById.set(id, { name, wireName: call.name })
+  if (name === bridge.historyName) return true
+  if (delta && !id && pending.lastTool === name) return true
+  if (pending.announcedTool && pending.announcedTool !== name) return false
+  pending.announcedTool = name
+  return true
+}
+
 function changesSession(resource, update, idle = false) {
   const kind = update?.sessionUpdate
   if (kind === 'tool_call' || kind === 'tool_call_update') {
-    const name = update.name ?? update.toolCall?.name
-    const canonicalName = resource.bridge?.canonicalToolName?.(name) ?? resource.bridge?.canonicalAcpToolCall?.(update.toolCall ?? update)
-    if (canonicalName) {
-      if (!resource.completedToolNames?.has(canonicalName)) {
-        resource.pendingToolNames ??= new Set()
-        resource.pendingToolNames.add(canonicalName)
-      }
-      return false
-    }
-    return true
+    return !observeTool(resource.pendingPrompt, update, kind === 'tool_call_update')
   }
   if (kind === 'config_option_update') {
     // agy 1.5.23 broadcasts the current model, effort and mode at prompt start.
@@ -522,6 +537,9 @@ function changesSession(resource, update, idle = false) {
     return typeof update.content?.text !== 'string'
   }
   if (kind === 'agent_message_chunk') return idle || typeof update.content?.text !== 'string'
+  // Native auto-compaction is internal to the ACP session. It is not a new
+  // assistant message, nor a DSH checkpoint to replay or expose to the user.
+  if (kind === 'compaction_update' || kind === 'compaction_summary_chunk') return false
   return !['usage_update', 'available_commands_update', 'session_info_update'].includes(kind)
 }
 
@@ -535,7 +553,7 @@ function watchIdle(resource) {
 
 function startPrompt(resource, prompt, updates, pool, key) {
   const { client, sessionId, bridge } = resource
-  const pending = { updates, bridge }
+  const pending = { updates, bridge, toolsById: new Map() }
   resource.pendingPrompt = pending
   const settle = item => {
     pending.settled = true
@@ -569,7 +587,7 @@ function parkHandoff(resource, signal, pool, key) {
   pending.detach = () => signal.removeEventListener('abort', abort)
 }
 
-async function closeConversation(resource) {
+async function closeConversation(resource, publish) {
   const { client, sessionId, closeSupported, bridge } = resource
   const geminiDir = resource.geminiDir
   resource.geminiDir = undefined
@@ -598,8 +616,8 @@ async function closeConversation(resource) {
     }
     await client.close()
   }
-  if (geminiDir) await rm(geminiDir, { recursive: true, force: true })
-  return clean
+  const saved = clean && !resource.dirty && publish?.()
+  if (geminiDir && !saved) await rm(geminiDir, { recursive: true, force: true })
 }
 
 const CATALOG_RETRY_DELAY_MS = 1000
@@ -614,12 +632,14 @@ class AntigravityAdapter extends LlmAdapter {
     this.sessions = sessions
     this.config = config
     this.cursorStore = cursorStore
-    this.conversations = new ConversationPool(closeConversation, { publish: idle => {
-      const { resource, key, owner, cursor, route } = idle
-      if (resource.canResume && resource.selection && cursor.kind !== 'handoff') this.cursorStore?.publish(key, owner, {
-        cursor, route, selection: resource.selection, sessionId: resource.sessionId,
+    this.conversations = new ConversationPool((resource, idle) => closeConversation(resource, () => {
+      if (!idle?.owner || !resource.directoryId || !resource.canResume || !resource.selection || idle.cursor.kind === 'handoff') return false
+      return this.cursorStore.publish(idle.key, idle.owner, {
+        cursor: idle.cursor, route: idle.route, selection: resource.selection,
+        sessionId: resource.sessionId, directoryId: resource.directoryId,
+        historyRefs: resource.historyRefs,
       })
-    } })
+    }))
   }
 
   refreshCatalog() {
@@ -659,7 +679,7 @@ class AntigravityAdapter extends LlmAdapter {
   async dispose() {
     this.discovery.abort(new LlmError('Antigravity adapter is closed.', 'ABORTED'))
     await Promise.allSettled([this.conversations.dispose(), this.catalog?.promise])
-    this.cursorStore?.close()
+    await this.cursorStore?.close()
   }
 
   workspaceFor(sessionId) {
@@ -739,11 +759,17 @@ class AntigravityAdapter extends LlmAdapter {
     // customizations for tool-enabled chats so bundled MCP/terminal tools cannot
     // conflict with the bridge or trigger an unrelated permission request.
     const geminiDir = resource.geminiDir ??= await mkdtemp(resolvePath(tmpdir(), 'dsh-agy-gemini-'))
+    // DSH includes the original tool catalog for cache locality on summaries.
+    // A checkpoint must be text only, never a new tool request.
+    const summary = options.purpose === 'compaction'
+    const enableTools = !summary && options.tools?.length
     const args = description ? ['--agent', 'image-generator', '--include-default-customizations=false']
-      : ['--sandbox', ...(options.tools?.length ? ['--process-per-session', '--include-default-customizations=false'] : [])]
+      : ['--sandbox', ...(enableTools ? ['--process-per-session'] : []),
+        ...(enableTools || summary ? ['--include-default-customizations=false'] : [])]
     args.push('--gemini-dir', geminiDir)
     const { client, initialized } = await startAcpClient(this.subprocess, {
       cwd, signal: resource.controller.signal, args, clientInfo,
+      sessionCompaction: !description && options.purpose == null,
     })
     resource.client = client
     let latestConfigOptions
@@ -757,15 +783,9 @@ class AntigravityAdapter extends LlmAdapter {
     const promptCapabilities = initialized?.agentCapabilities?.promptCapabilities ?? initialized?.agent_capabilities?.prompt_capabilities
     resource.supportsImages = promptCapabilities?.image === true
 
-    if (!description && options.tools?.length) {
-      resource.bridge = await openToolBridge(options.tools)
-    }
-    const capabilities = initialized.agentCapabilities?.sessionCapabilities ?? initialized.agent_capabilities?.session_capabilities
-    resource.canResume = Boolean(capabilities?.resume)
-    resource.closeSupported = Boolean(capabilities?.close)
-    if (resumeId && !resource.canResume) throw new Error('Antigravity ACP does not advertise session/resume')
-    const created = await client.request(resumeId ? 'session/resume' : 'session/new', {
-      ...(resumeId && { sessionId: resumeId }), cwd, mcpServers: resource.bridge ? [resource.bridge.server] : [],
+    const { created, prepared } = await startChatSession({
+      resource, initialized, options, cwd, resumeId, withTools: !description && enableTools, image: Boolean(description),
+      measure: input => encodePrompt(input, this.attachments, resource.supportsImages, undefined, true),
     })
     const sessionId = resumeId ?? created?.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0 || (resumeId && created?.sessionId && created.sessionId !== resumeId)) {
@@ -825,6 +845,7 @@ class AntigravityAdapter extends LlmAdapter {
       effectiveOptions = effortResult?.configOptions ?? latestConfigOptions ?? activeConfigOptions
     }
     resource.selection = configSelection(effectiveOptions, selected)
+    return prepared
   }
 
   async *stream(options, catalog) {
@@ -901,12 +922,24 @@ class AntigravityAdapter extends LlmAdapter {
       resource.controller.signal.throwIfAborted()
       const claim = key && call.retain && this.cursorStore?.claim(key)
       call.owner = claim?.owner
+      const prior = claim?.prior
+      let coldOptions
+      if (call.start && prior) this.cursorStore.discard(prior.directoryId)
       if (!call.start) {
-        const prior = claim?.prior
         const start = prior?.route === call.route && typeof prior?.sessionId === 'string' && prior.sessionId.length > 0
           ? continuationStart(prior.cursor, options) : 0
+        if (prior && !start) this.cursorStore.discard(prior.directoryId)
         if (start) {
           try {
+            resource.geminiDir = await this.cursorStore.acquireDirectory(prior.directoryId, true)
+            if (!resource.geminiDir) throw new Error('Native session cache no longer available')
+            resource.directoryId = prior.directoryId
+            if (prior.historyRefs) {
+              if (!Array.isArray(prior.historyRefs) || !prior.historyRefs.every(i => Number.isSafeInteger(i) && i >= 0 && i < prior.cursor.count)) {
+                throw new Error('Invalid ACP history index')
+              }
+              resource.historyRefs = prior.historyRefs
+            }
             await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate, prior.sessionId)
             if (!prior.selection || resource.selection !== prior.selection) throw new Error('ACP session configuration changed')
             if (resource.bridge && !resource.bridge.listed) throw new Error('MCP bridge not loaded on resume')
@@ -920,7 +953,13 @@ class AntigravityAdapter extends LlmAdapter {
             for (const name of Object.keys(resource)) if (name !== 'controller') delete resource[name]
           }
         }
-        if (!call.start) await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
+        if (!call.start) {
+          if (call.owner) {
+            resource.geminiDir = await this.cursorStore.acquireDirectory(call.owner, false)
+            if (resource.geminiDir) resource.directoryId = call.owner
+          }
+          coldOptions = await this.openConversation(resource, options, cwd, model, catalogModel, description, onUpdate)
+        }
       }
       const { client, sessionId, bridge, supportsImages, selectedModel } = resource
       client.onUpdate = onUpdate
@@ -931,7 +970,7 @@ class AntigravityAdapter extends LlmAdapter {
       if (!pendingPrompt) {
         // Retained sessions already have the system prompt, tool guidance and
         // committed prior turns. Encode only messages after the verified cursor.
-        const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : options
+        const promptOptions = call.start ? { ...options, system: undefined, messages: options.messages.slice(call.start) } : coldOptions
         const continuedInMemory = Boolean(call.start && !call.resumed)
         promptBlocks = imagePrompt ?? await promptContent(
           promptOptions,
@@ -964,9 +1003,16 @@ class AntigravityAdapter extends LlmAdapter {
           if (cancelled || options.signal?.aborted || params?.sessionId !== sessionId ||
               !(bridge.ownsToolName(params.toolCall?.name) || bridge.canonicalAcpToolCall?.(params.toolCall)) || !Array.isArray(params.options)) return
           const once = params.options.find(option => option?.kind === 'allow_once' && typeof option.optionId === 'string')
-          if (once) return { outcome: 'selected', optionId: once.optionId }
+          if (once) {
+            // A permission request may precede the first tool notification.
+            if (!observeTool(resource.pendingPrompt, params.toolCall)) resource.dirty = true
+            return { outcome: 'selected', optionId: once.optionId }
+          }
         }
-        bridge.arm((calls, toolName) => updates.push({ kind: 'tool', calls, toolName }))
+        bridge.arm(
+          (calls, toolName) => updates.push({ kind: 'tool', calls, toolName }),
+          resource.historyRefs && historyReader(options.messages, resource.historyRefs),
+        )
       } else if (description) {
         nativeImages = await createNativeImages({
           sessionId, signal: options.signal, maxBytes: this.attachments?.imageLimits?.maxImageBytes,
@@ -1030,11 +1076,9 @@ class AntigravityAdapter extends LlmAdapter {
           toolCalls = item.calls
           pendingPrompt.calls = item.calls
           const expectedName = `mcp_${bridge.server.name}_${item.toolName}`
-          const observedNames = resource.pendingToolNames ?? new Set()
-          if ([...observedNames].some(name => name !== expectedName)) resource.dirty = true
-          resource.completedToolNames ??= new Set()
-          resource.completedToolNames.add(expectedName)
-          resource.pendingToolNames?.clear()
+          if (pendingPrompt.announcedTool && pendingPrompt.announcedTool !== expectedName) resource.dirty = true
+          pendingPrompt.lastTool = expectedName
+          pendingPrompt.announcedTool = undefined
           if (!retainHandoff) {
             client.onPermission = undefined
             try { client.notify('session/cancel', { sessionId }) } catch {}
@@ -1078,7 +1122,7 @@ class AntigravityAdapter extends LlmAdapter {
 
       inPrompt = false
       if (!toolCalls) {
-        if (resource.pendingToolNames?.size) resource.dirty = true
+        if (pendingPrompt?.announcedTool) resource.dirty = true
         bridge?.disarm()
         if (resource.pendingPrompt === pendingPrompt) resource.pendingPrompt = undefined
         watchIdle(resource)
@@ -1143,5 +1187,6 @@ class AntigravityAdapter extends LlmAdapter {
 }
 
 export function createMainAdapter(ctx, config, cursorStore = profileCursorStore(ctx.get?.('profileContext')?.dir)) {
-  return new AntigravityAdapter(ctx.subprocess, ctx.attachments, ctx.sessions, config, cursorStore)
+  return new AntigravityAdapter(ctx.subprocess, ctx.attachments, ctx.sessions, config,
+    config?.persistNativeSessions === false ? undefined : cursorStore)
 }

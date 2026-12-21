@@ -1,6 +1,6 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "2.2.21",
+  "version": "2.3.0",
   "description": "Google Antigravity ACP models and subagent for DeepSeek Harness",
   "type": "module",
   "exports": {
@@ -15,6 +15,8 @@
     "index.js",
     "antigravity-agent.js",
     "main-provider.js",
+    "history-handoff.js",
+    "acp-session.js",
     "prompt-budget.js",
     "native-compaction.js",
     "acp-persistence.js",

@@ -48,6 +48,28 @@ test('advertises the supplied tool and a bounded batch wrapper over loopback', a
   assert.equal((await fetch(bridge.server.url, { headers: auth(bridge) })).status, 405)
 })
 
+test('history is a read-only, non-batchable page available only while armed', async t => {
+  const bridge = await openToolBridge([tool], undefined, true)
+  t.after(() => bridge.close())
+  const history = 'dsh_history_read'
+  const list = (await (await post(bridge, rpc('tools/list', {}))).json()).result.tools
+  assert.ok(list.some(t => t.name === history))
+  assert.deepEqual(list.find(t => t.name === bridge.batchName).inputSchema.properties.calls.items.properties.name.enum, [tool.name])
+  const request = (name, args) => post(bridge, rpc('tools/call', { name, arguments: args })).then(r => r.json())
+  const item = { itemId: 'H3' }
+  assert.ok((await request(history, item)).error)
+  bridge.arm(() => assert.fail('history must not dispatch DSH calls'), args => args.itemId === 'H3' ? { text: 'page' } : undefined)
+  assert.ok((await request(history, { itemId: 'H99' })).error)
+  assert.ok((await request(bridge.batchName, { calls: Array(2).fill({ name: history, arguments: item }) })).error)
+  const page = await request(history, item)
+  assert.deepEqual(JSON.parse(page.result.content[0].text), { text: 'page' })
+  bridge.disarm()
+  assert.ok((await request(history, item)).error)
+  const other = await fixture(t)
+  other.arm()
+  assert.ok((await (await post(other, rpc('tools/call', { name: history, arguments: item }))).json()).error)
+})
+
 test('isolates requests by token and refuses cross-origin access', async t => {
   const a = await fixture(t)
   const b = await fixture(t)

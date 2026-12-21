@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PassThrough, Writable } from 'node:stream'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AcpCursorStore } from '../acp-persistence.js'
@@ -20,7 +20,8 @@ async function fixture(t, behavior = {}) {
   const filename = join(dir, 'cursor.sqlite')
   const requests = [], adapters = []
   let worker = 0
-  const subprocess = { async resolveExecutable() { return 'agy' }, spawn() {
+  const subprocess = { async resolveExecutable() { return 'agy' }, spawn({ argv }) {
+    const geminiDir = argv[argv.indexOf('--gemini-dir') + 1]
     const id = ++worker
     const stdout = new PassThrough()
     const status = Promise.withResolvers()
@@ -30,7 +31,8 @@ async function fixture(t, behavior = {}) {
       { id: 'thought_level', type: 'select', currentValue: 'low', options: [{ value: 'high' }] },
     ]
     async function respond({ id: requestId, method, params }) {
-      requests.push({ worker: id, method, params })
+      const entry = { worker: id, method, params, geminiDir }
+      requests.push(entry)
       if (requestId == null) return
       const scripted = await behavior.onRequest?.({ id, method, params })
       let result = scripted
@@ -42,6 +44,7 @@ async function fixture(t, behavior = {}) {
               const response = await fetch(server.url, { method: 'POST', headers: { 'content-type': 'application/json', ...Object.fromEntries(server.headers.map(h => [h.name, h.value])) },
                 body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', id: 1 }) })
               assert.ok(response.ok)
+              entry.listed = (await response.json()).result.tools.map(tool => tool.name)
             }
             result = { configOptions, ...(method === 'session/new' && { sessionId: `upstream-${id}` }) }
             break
@@ -198,6 +201,81 @@ for (const failure of ['missing session', 'unsupported capability']) test(`rebui
   assert.notEqual(f.prompts()[0].params.sessionId, f.prompts()[1].params.sessionId)
   assert.match(f.lastText(), /private word/)
   assert.match(f.lastText(), /Answer the latest user message\. Role sections are history\./)
+})
+
+test('private native state and omitted-item indices follow only an exact disk continuation', async t => {
+  const f = await fixture(t)
+  const config = { tools: [tool] }
+  const history = [first, { role: 'assistant', content: [{ type: 'text', text: 'historical'.repeat(9000) }] }, next]
+  const a = f.adapter()
+  const answer = await f.turn(a, history, config)
+  await a.dispose()
+  const original = f.requests.find(r => r.method === 'session/new')
+  assert.ok((await stat(original.geminiDir)).isDirectory())
+  const followup = user('u3', 'Next step')
+  const b = f.adapter()
+  const more = await f.turn(b, [...history, answer, followup], config)
+  await b.dispose()
+  const resumed = f.requests.find(r => r.method === 'session/resume')
+  assert.equal(resumed.geminiDir, original.geminiDir)
+  assert.ok(f.lastText().includes('Next step'))
+  assert.doesNotMatch(f.lastText(), /historical/)
+  assert.deepEqual(resumed.listed, ['lookup', 'dsh_batch', 'dsh_history_read'])
+  const c = f.adapter()
+  const edited = [user('u1', 'new history'), ...history.slice(1), answer, followup, more, user('u4', 'continue')]
+  await f.turn(c, edited, config)
+  await c.dispose()
+  assert.notEqual(f.prompts().at(-1).geminiDir, original.geminiDir)
+  await assert.rejects(stat(original.geminiDir), { code: 'ENOENT' })
+})
+
+test('native caching can be disabled without disabling memory reuse', async t => {
+  const f = await fixture(t)
+  const a = createMainAdapter({ subprocess: f.subprocess }, { persistNativeSessions: false }, new AcpCursorStore(f.filename))
+  try {
+    const answer = await f.turn(a, [first])
+    await f.turn(a, [first, answer, next])
+    assert.equal(f.prompts()[0].worker, f.prompts()[1].worker)
+  } finally { await a.dispose() }
+  await assert.rejects(stat(f.prompts()[0].geminiDir), { code: 'ENOENT' })
+  await assert.rejects(stat(f.filename), { code: 'ENOENT' })
+})
+
+test('only published native directories expire and clear never removes a live claim', async t => {
+  const f = await fixture(t)
+  const store = new AcpCursorStore(f.filename)
+  const { owner: old } = store.claim('old')
+  const { owner: live } = store.claim('live')
+  const oldPath = await store.acquireDirectory(old, false)
+  const livePath = await store.acquireDirectory(live, false)
+  assert.equal(store.directory('../outside'), undefined)
+  const clock = t.mock.method(Date, 'now', () => 1)
+  store.publish('old', old, { directoryId: old })
+  clock.mock.restore()
+  assert.equal(store.claim('old').prior, undefined)
+  store.clear()
+  assert.equal(store.publish('live', live, { directoryId: live }), false)
+  await store.close()
+  await assert.rejects(stat(oldPath), { code: 'ENOENT' })
+  assert.ok((await stat(livePath)).isDirectory())
+})
+
+test('a bounded set of idle native sessions is retained and account refresh drops the rest', async t => {
+  const f = await fixture(t)
+  const store = new AcpCursorStore(f.filename)
+  const paths = []
+  for (let i = 0; i < 33; i++) {
+    const key = `s${i}`
+    const { owner } = store.claim(key)
+    paths.push(await store.acquireDirectory(owner, false))
+    store.publish(key, owner, { directoryId: owner })
+  }
+  const present = async () => (await Promise.allSettled(paths.map(p => stat(p)))).filter(r => r.status === 'fulfilled').length
+  await Promise.all(store.removals)
+  assert.equal(await present(), 32)
+  store.clear()
+  await store.close()
+  assert.equal(await present(), 0)
 })
 
 test('independent SQLite handles atomically consume a cursor and reject late publishers', async t => {

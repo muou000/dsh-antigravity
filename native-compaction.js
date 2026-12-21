@@ -1,6 +1,6 @@
 import { REPLAY_TOO_LARGE, TEXT_BUDGET } from './prompt-budget.js'
 
-const SUMMARY_RESERVE = 4096 // native summary instruction and ACP tool directions
+const SUMMARY_RESERVE = 4096 // planning allowance for the summary instruction and checkpoint
 const MAX_SUMMARY_CALLS = 8
 
 // Keep all human input admitted to the current turn, including steering and
@@ -55,7 +55,9 @@ function oldUnits(ctx, session, measure, turnStart) {
     nodes = ctx.get('tokenMeter')?.measure(session).nodes.filter(n => n.heuristicTokens > 0).map(n => n.seq)
     if (nodes?.length !== messages.length) return []
   }
-  let keep = 0, replied = true
+  const compactStart = messages[0]?.role === 'system' ? 1 : 0
+  const system = messages.slice(0, compactStart)
+  let keep = compactStart, replied = true
   for (const [i, message] of messages.entries()) {
     if (message.role === 'user' && message.source?.kind === 'user') {
       if (replied) keep = i
@@ -63,9 +65,6 @@ function oldUnits(ctx, session, measure, turnStart) {
     }
     if (message.role === 'assistant' || message.role === 'tool') replied = true
   }
-  const systemIndex = messages[0]?.role === 'system' ? 0 : -1
-  const system = systemIndex === 0 ? [messages[0]] : []
-  const compactStart = systemIndex === 0 ? 1 : 0
 
   if (turnStart == null) {
     if (measure([...system, ...messages.slice(keep)]) > TEXT_BUDGET) return []
@@ -74,11 +73,13 @@ function oldUnits(ctx, session, measure, turnStart) {
 
   // Find the current turn's surface suffix. Older compacted checkpoints can
   // have newer sequence numbers while still appearing earlier in the surface.
+  // The first system head is appended *inside* turn 1. It is already priced
+  // separately, so neither suffix nor compactable history may include it.
   let turnStartIndex = nodes.length
-  while (turnStartIndex && nodes[turnStartIndex - 1] >= turnStart) turnStartIndex--
+  while (turnStartIndex > compactStart && nodes[turnStartIndex - 1] >= turnStart) turnStartIndex--
   const prefixEnd = Math.min(keep, turnStartIndex)
   const protectedInputs = [
-    ...messages.slice(prefixEnd, turnStartIndex).filter((_, i) => prefixEnd + i !== systemIndex),
+    ...messages.slice(prefixEnd, turnStartIndex),
     ...messages.slice(turnStartIndex).filter(message => ['user', 'system', 'developer'].includes(message.role)),
   ]
   if (measure([...system, ...protectedInputs]) > TEXT_BUDGET) return []
@@ -89,13 +90,14 @@ function oldUnits(ctx, session, measure, turnStart) {
   ]
 }
 
-export function registerNativeCompaction(ctx, measure) {
+export function registerNativeCompaction(ctx, measurePrompt) {
   const attempted = new WeakMap()
   return ctx.on('agent/request-error', async ({ agent, turn, step, provider, purpose, failure, signal }, next) => {
     if (provider !== 'antigravity' || purpose != null || failure.code !== REPLAY_TOO_LARGE || signal.aborted) return next()
     const session = agent.session
-    const config = session.requestHeader()?.config
+    const { config, tools } = session.requestHeader() ?? {}
     if (config?.provider !== provider || config.purpose != null) return next()
+    const measure = messages => measurePrompt(messages, tools)
     const engine = ctx.get('compaction')
     if (engine?.config?.auto === false) return next()
     const key = `${turn}/${step}`
@@ -110,7 +112,7 @@ export function registerNativeCompaction(ctx, measure) {
       const messages = session.deriveMessages()
       const afterPrune = measure(messages)
       const pruned = session.surface.replaceGeneration > generation && afterPrune < before
-      if (engine && !(pruned && afterPrune <= target) && !signal.aborted) {
+      if (engine && !(pruned && afterPrune <= TEXT_BUDGET) && !signal.aborted) {
         const boundary = ctx.get('agents')?.turnBoundaryOf(session)
         const regions = oldUnits(ctx, session, measure, boundary?.openTurnStartSeq)
         const system = messages[0]?.role === 'system' ? [messages[0]] : []
@@ -151,19 +153,20 @@ export function registerNativeCompaction(ctx, measure) {
               break
             }
             current = measure(session.deriveMessages())
-            if (current <= target) break
+            if (current <= TEXT_BUDGET) break
             i = j
           }
-          if (stalled || current <= target || calls >= MAX_SUMMARY_CALLS || signal.aborted) break
+          if (stalled || current <= TEXT_BUDGET || calls >= MAX_SUMMARY_CALLS || signal.aborted) break
         }
       }
     } catch (error) {
       if (!signal.aborted) ctx.logger?.warn(`Antigravity replay compaction failed: ${error?.code ?? error?.name ?? 'unknown'}`)
     }
-    // Only committed native replacements that reduce the actual serialized
-    // history justify a new model attempt. The adapter checks the final wire.
-    if (!signal.aborted && session.surface.replaceGeneration > generation && measure(session.deriveMessages()) < before) {
-      return { kind: 'retry' }
+    // A partial prune alone is not a reason to spend the single retry on a
+    // request we already know will fail the adapter’s wire-size guard.
+    if (!signal.aborted && session.surface.replaceGeneration > generation) {
+      const after = measure(session.deriveMessages())
+      if (after < before && after <= TEXT_BUDGET) return { kind: 'retry' }
     }
     return next()
   })

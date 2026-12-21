@@ -43,6 +43,42 @@ test('native pruning alone makes the retry fit', async () => {
   assert.deepEqual(await h.run(), { kind: 'retry' }); assert.equal(h.prunes, 1); assert.deepEqual(h.calls, [])
 })
 
+test('the first turn includes the system head once, even after re-sequencing pruned results', async () => {
+  const system = { ...user('s'.repeat(104_000)), role: 'system' }
+  const question = user('Check the benchmark data.')
+  const context = user('c'.repeat(16_000), 'runtime-context')
+  const call = (...ids) => ({ role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id })) })
+  const result = (id, bytes) => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text: 'r'.repeat(bytes) }] })
+  const recent = [call('c'), result('c', 43_000)]
+  const h = fixture([system, question, context, call('a', 'b'), result('b', 80_000), result('a', 12_000), ...recent], {
+    turnStart: 0, prune: replace => replace(4, 4, result('b', 13_000)),
+  })
+  assert.deepEqual(await h.run(), { kind: 'retry' })
+  assert.deepEqual(h.calls, [[3, 5]], 'summarize the complete older group, not the protected input or latest result')
+  const messages = h.session.deriveMessages()
+  assert.deepEqual(messages.slice(0, 3), [system, question, context])
+  assert.deepEqual(messages.slice(-recent.length), recent)
+  assert.ok(measure(messages) <= 180_000)
+})
+
+test('a larger than estimated checkpoint stops recovery as soon as the wire fits', async () => {
+  const h = fixture([user('a'.repeat(32_000)), assistant('b'.repeat(90_000)), user('c'.repeat(70_000))], {
+    compact({ start, end, replace }) { replace(start, end, user('x'.repeat(18_000), 'compact-checkpoint')) },
+  })
+  assert.deepEqual(await h.run(), { kind: 'retry' })
+  assert.deepEqual(h.calls, [[0, 0]])
+  assert.ok(measure(h.session.deriveMessages()) <= 180_000)
+})
+
+test('partial pruning cannot spend the only retry on a still-oversized replay', async () => {
+  const h = fixture([user('first'), assistant(big.repeat(4))], {
+    turnStart: 0, prune: replace => replace(1, 1, assistant(big.repeat(3))),
+    compact() { throw new Error('summary unavailable') },
+  })
+  assert.equal(await h.run(), 'next')
+  assert.ok(measure(h.session.deriveMessages()) > 180_000)
+})
+
 test('summarizes measured balanced regions in surface order, keeping the open user turn and system head', async () => {
   const call = { role: 'assistant', content: [{ type: 'tool-call', id: 'a' }, { type: 'tool-call', id: 'b' }] }
   const result = (id, text) => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text }] })

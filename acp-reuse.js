@@ -7,8 +7,9 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 function historyDigest(messages, end) {
   const hash = createHash('sha256')
   for (let i = 0; i < end; i++) {
-    const { id, role, content, toolCallId, isError } = messages[i]
-    hash.update(JSON.stringify([id, role, content, toolCallId, isError])).update('\n')
+    const { id, role, content, toolCallId, isError, source } = messages[i]
+    // The handoff projection distinguishes user input from runtime notices.
+    hash.update(JSON.stringify([id, role, content, toolCallId, isError, source?.kind])).update('\n')
   }
   return hash.digest('hex')
 }
@@ -67,9 +68,8 @@ export class ConversationPool {
 
   releasing = new Map()
 
-  constructor(close, { idleMs = 5 * 60_000, limit = 4, publish } = {}) {
+  constructor(close, { idleMs = 5 * 60_000, limit = 4 } = {}) {
     this.close = close
-    this.publish = publish
     this.idleMs = idleMs
     this.limit = limit
   }
@@ -103,9 +103,7 @@ export class ConversationPool {
   }
 
   retire(resource, idle) {
-    const done = this.close(resource).then(clean => {
-      if (clean && idle?.owner && !resource.dirty) this.publish?.(idle)
-    })
+    const done = this.close(resource, idle)
     this.closing.add(done)
     if (idle) this.releasing.set(idle.key, done)
     const settled = () => {

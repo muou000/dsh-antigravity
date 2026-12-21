@@ -43,16 +43,19 @@ export function routingCapabilities(config) {
 export const Config = z.object({
   subagentEnabled: z.boolean().default(true).volatile(),
   disabledModels: z.array(z.string()).default([]).volatile(),
+  persistNativeSessions: z.boolean().default(true),
   priceMultiplier: z.number().min(0).max(MAX_PRICE_MULTIPLIER).step(PRICE_MULTIPLIER_STEP).default(DEFAULT_PRICE_MULTIPLIER).volatile(),
 }).i18n({
   en: {
     subagentEnabled: 'Allow Antigravity subagent delegations.',
     disabledModels: 'Model IDs disabled for Antigravity in chats and subagent tasks.',
+    persistNativeSessions: 'Cache isolated agy session data to resume after idle or restart (up to 7 days).',
     priceMultiplier: 'Price multiplier applied by routing to all Antigravity models (0–1000, up to 6 decimals).',
   },
   zh: {
     subagentEnabled: '允许使用 Antigravity 子代理委派任务。',
     disabledModels: '在 Antigravity 对话和子代理任务中停用的模型 ID。',
+    persistNativeSessions: '在本机缓存独立的 agy 会话数据，支持空闲或重启后恢复（闲置 7 天后回收）。',
     priceMultiplier: '路由器应用于所有 Antigravity 模型的价格倍率（0–1000，最多 6 位小数）。',
   },
 })
@@ -97,7 +100,7 @@ export function apply(ctx, config) {
     // rc.5 does not carry tool support in its detached model metadata. Router
     // can read this Host-only declaration after preparing an exact route.
     unregisterRoutingCapabilities = ctx.provide?.('antigravityRoutingCapabilities', routingCapabilities(config))
-    if (ctx.on) unregisterCompaction = registerNativeCompaction(ctx, messages => measurePrompt(messages, ctx.attachments))
+    if (ctx.on) unregisterCompaction = registerNativeCompaction(ctx, (messages, tools) => measurePrompt(messages, ctx.attachments, tools))
     ctx.on?.('loader/volatile-update', syncSubagentRegistration)
     syncSubagentRegistration()
     registerAntigravityRemote(ctx, {

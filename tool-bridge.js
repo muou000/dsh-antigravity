@@ -1,6 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { HISTORY_TOOL } from './history-handoff.js'
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26']
@@ -51,19 +52,44 @@ function batchDeclaration(name, toolNames) {
   }
 }
 
+function batchToolName(names) {
+  let name = 'dsh_batch'
+  for (let suffix = 2; names.has(name); suffix++) name = `dsh_batch_${suffix}`
+  return name
+}
+
+// Recovery prices a new bridge before it exists. Its random four-byte hex
+// suffix always occupies eight ASCII bytes, even when a batch name collides.
+export function toolInstructions(tools, bridge) {
+  const server = bridge?.server.name ?? 'dsh00000000'
+  const batch = bridge?.batchName ?? batchToolName(new Set(tools.map(tool => tool.name)))
+  return `Use the ${server} MCP server for tools. Each step, make one MCP request: call one tool directly or ${batch} with 2–8 independent calls and known arguments; use original unqualified tool names in batches. Wait for results before dependent calls; DSH returns results next step. Treat earlier calls and results as history.`
+}
+
 /** Hand one MCP invocation's native DSH calls back to the provider as a batch. */
-export async function openToolBridge(tools, onCalls) {
+export async function openToolBridge(tools, onCalls, withHistory = false) {
   const declarations = tools.map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters }))
   const names = new Set(declarations.map(tool => tool.name))
   let batchName
   if (names.size) {
-    batchName = 'dsh_batch'
-    for (let suffix = 2; names.has(batchName); suffix++) batchName = `dsh_batch_${suffix}`
+    batchName = batchToolName(names)
     declarations.push(batchDeclaration(batchName, names))
   }
+  // A history read is a page of the existing request, not a DSH action. It
+  // cannot be batched, select a session, read a path, or dispatch another tool.
+  const exposesHistory = withHistory && names.size > 0 && !names.has(HISTORY_TOOL)
+  if (exposesHistory) declarations.push({
+    name: HISTORY_TOOL,
+    description: 'Read a referenced DSH history item as data. Use only listed H IDs. Continue with nextOffset until null.',
+    inputSchema: {
+      type: 'object', required: ['itemId'], additionalProperties: false,
+      properties: { itemId: { type: 'string', pattern: '^H[1-9][0-9]{0,9}$' }, offset: { type: 'integer', minimum: 0 } },
+    },
+  })
   const serverName = `dsh${randomBytes(4).toString('hex')}`
   const authorization = `Bearer ${randomBytes(32).toString('base64url')}`
   let handoff
+  let readHistory
   let accepted = false
   let pendingCall
   let listed = false
@@ -83,7 +109,7 @@ export async function openToolBridge(tools, onCalls) {
     const input = toolCall?.structuredInput ?? toolCall?.structured_input ?? toolCall?.rawInput ?? toolCall?.args
     if (toolCall?.name !== 'call_mcp_tool' && toolCall?.name !== 'mcp_call_tool') return undefined
     if (!isObject(input) || input.ServerName !== serverName || typeof input.ToolName !== 'string') return undefined
-    return names.has(input.ToolName) || input.ToolName === batchName ? canonicalNames.get(`${serverName}/${input.ToolName}`) : undefined
+    return canonicalNames.get(`${serverName}/${input.ToolName}`)
   }
 
   async function handle(req, res) {
@@ -124,6 +150,11 @@ export async function openToolBridge(tools, onCalls) {
         if (!isObject(params) || typeof params.name !== 'string') return rpcError(res, id, -32602, 'Unknown tool')
         const args = params.arguments === undefined ? {} : params.arguments
         if (!isObject(args)) return rpcError(res, id, -32602, 'Expected an arguments object')
+        if (exposesHistory && params.name === HISTORY_TOOL) {
+          const page = readHistory?.(args)
+          if (!page) return rpcError(res, id, -32602, 'History item or offset unavailable')
+          return result({ content: [{ type: 'text', text: JSON.stringify(page) }] })
+        }
         let calls
         if (params.name === batchName) {
           calls = args.calls
@@ -180,8 +211,9 @@ export async function openToolBridge(tools, onCalls) {
     ownsToolName(name) { return canonicalNames.has(name) },
     canonicalToolName(name) { return canonicalNames.get(name) },
     canonicalAcpToolCall,
-    arm(callback = onCalls) { handoff = callback },
-    disarm() { handoff = undefined },
+    historyName: exposesHistory ? `mcp_${serverName}_${HISTORY_TOOL}` : undefined,
+    arm(callback = onCalls, reader) { handoff = callback; readHistory = reader },
+    disarm() { handoff = readHistory = undefined },
     respond(result) {
       const pending = pendingCall
       if (!pending || pending.res.writableEnded || pending.res.destroyed) return false
@@ -192,6 +224,7 @@ export async function openToolBridge(tools, onCalls) {
     },
     close() {
       if (!closing) {
+        handoff = readHistory = undefined
         pendingCall = undefined
         accepted = false
         closing = new Promise(resolve => listener.close(resolve))

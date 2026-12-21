@@ -219,6 +219,7 @@ class AcpClient {
 
 export async function startAcpClient(subprocess, {
   cwd, signal, args = [], clientInfo, onUpdate, onPermission,
+  sessionCompaction = false,
   timeoutMs = DEFAULT_TIMEOUT_MS, graceMs = DEFAULT_GRACE_MS, maxFrameBytes = MAX_FRAME_BYTES,
 } = {}) {
   if (signal?.aborted) throw aborted()
@@ -239,7 +240,10 @@ export async function startAcpClient(subprocess, {
   try {
     const initialized = await client.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: false } },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: false },
+        ...(sessionCompaction && { session: { compaction: {} } }),
+      },
       ...(clientInfo && { clientInfo }),
     })
     if (initialized?.protocolVersion !== PROTOCOL_VERSION) {

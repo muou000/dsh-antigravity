@@ -8,6 +8,8 @@ import { Buffer } from 'node:buffer'
 import { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { apply, Config } from '../index.js'
+import { measurePrompt } from '../main-provider.js'
+import { promptBytes } from '../prompt-budget.js'
 
 function contextFor({ failRemoteRegistration = false, failSubagentRegistration = false, subprocess = {}, onAdapter, attachments = {}, sessions } = {}) {
   const disposed = []
@@ -39,7 +41,7 @@ function contextFor({ failRemoteRegistration = false, failSubagentRegistration =
   return { ctx, disposed }
 }
 
-function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel, onSelect, extraModels = [], sessionId = 'discovery-session' } = {}) {
+function acpSubprocess({ supportsImages = true, systemAppend = false, onPrompt, onSessionNew, onCancel, onSelect, extraModels = [], sessionId = 'discovery-session' } = {}) {
   let spawnCount = 0
   let resolveExecutableCount = 0
   const modelValues = [
@@ -133,7 +135,9 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
         if (message.method === 'initialize') {
           result = {
             protocolVersion: 1,
+            ...(systemAppend && { agentInfo: { version: '1.6.1' } }),
             agentCapabilities: {
+              ...(systemAppend && { _meta: { antigravity: { systemPrompt: { append: true } } } }),
               sessionCapabilities: { close: true },
               promptCapabilities: { image: supportsImages },
             },
@@ -171,7 +175,7 @@ function acpSubprocess({ supportsImages = true, onPrompt, onSessionNew, onCancel
             for (const line of String(data).split(/\r?\n/).filter(Boolean)) {
               const message = JSON.parse(line)
               queueMicrotask(() => respond(message).catch(error => {
-                send({ id: message.id, error: { code: -32603, message: String(error.stack ?? error) } })
+                send({ id: message.id, error: { code: error.rpcCode ?? -32603, message: String(error.stack ?? error) } })
               }))
             }
             return true
@@ -254,7 +258,7 @@ test('built-in capacity is available before generation and unknown models learn 
   const alias = 'gemini-4-neon-high'
   const unknownModel = 'claude-4-opus'
   const config = Config({ contextWindows: { [model]: 16000, [unknownModel]: 64000 } })
-  assert.deepEqual(Object.keys(Config.dict), ['subagentEnabled', 'disabledModels', 'priceMultiplier'])
+  assert.equal(Object.hasOwn(Config.dict, 'contextWindows'), false)
   const subprocess = acpSubprocess({ onPrompt({ sessionId }, peer) {
     peer.notify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 1200, size: 32768 } })
   } })
@@ -835,6 +839,76 @@ for (const oversize of ['result', 'additional context']) test(`rejects oversized
   assert.equal(endpoint.length, 1, 'no replacement worker for an input that already exceeds the budget')
 })
 
+test('partial ACP tool updates keep one live prompt across steps larger than a full replay', { timeout: 10000 }, async t => {
+  let endpoint, prompts = 0
+  const replies = []
+  const tools = [marker, { ...marker, name: 'dsh_batch' }]
+  const messages = [{ role: 'system', content: [{ type: 'text', text: 's'.repeat(104_000) }] }, firstUser]
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    async onPrompt({ sessionId, prompt }, peer) {
+      prompts++
+      assert.equal(promptBytes(prompt), measurePrompt(messages, undefined, tools))
+      const notify = update => peer.notify('session/update', { sessionId, update })
+      for (const position of [1, 2]) {
+        const toolCallId = `acp-${position}`
+        const args = { position }
+        const toolCall = { toolCallId, name: 'call_mcp_tool', args: { ServerName: endpoint.name, ToolName: marker.name, Arguments: args } }
+        if (position === 1) notify({ sessionUpdate: 'tool_call', ...toolCall, status: 'pending' })
+        const { outcome } = await peer.request('session/request_permission', { sessionId, toolCall,
+          options: [{ kind: 'allow_once', optionId: 'once' }],
+        })
+        assert.equal(outcome.optionId, 'once')
+        notify({ sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' })
+        const response = await mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: args }, position)
+        replies.push((await response.json()).result.content[0].text)
+        notify({ sessionUpdate: 'tool_call_update', toolCallId, name: toolCall.name, status: 'completed' })
+      }
+    },
+  })
+  const send = () => turn(adapter, { ...reuseOptions, system: undefined, tools, messages: structuredClone(messages) })
+  const results = ['A'.repeat(48_000), 'B'.repeat(48_000)]
+  for (const [index, text] of results.entries()) {
+    const assistant = settledAssistant(await send(), `a${index}`)
+    assert.ok(assistant.source.replayState?.response.antigravityTurn, 'a status-only delta is not a new tool call')
+    const call = assistant.content.find(block => block.type === 'tool-call')
+    messages.push(assistant, { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text }] })
+  }
+  assert.ok(measurePrompt(messages) > 180_000)
+  const final = await send()
+  assert.equal(final.at(-1).reason.kind, 'stop')
+  assert.ok(final.at(-1).replayState?.response.antigravityTurn)
+  assert.deepEqual(replies, results)
+  assert.equal(prompts, 1)
+})
+
+for (const [label, delta] of [
+  ['unknown ID', { toolCallId: 'not-seen' }],
+  ['conflicting identity', { name: 'shell' }],
+  ['conflicting server', { name: 'call_mcp_tool', rawInput: { ServerName: 'other', ToolName: marker.name } }],
+  ['different listed tool', { name: 'call_mcp_tool', args: { ToolName: 'dsh_batch' } }],
+]) test(`a tool update with ${label} still invalidates the ACP cursor`, { timeout: 5000 }, async t => {
+  let endpoint
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    async onPrompt({ sessionId }, peer) {
+      const notify = update => peer.notify('session/update', { sessionId, update: { toolCallId: 'known', ...update } })
+      notify({ sessionUpdate: 'tool_call', name: `${endpoint.name}/${marker.name}` })
+      notify({ sessionUpdate: 'tool_call_update', status: 'in_progress', ...delta,
+        ...(delta.args && { args: { ServerName: endpoint.name, ...delta.args } }),
+      })
+      await mcpPost(endpoint, 'tools/call', { name: marker.name, arguments: { position: 1 } }).catch(() => {})
+    },
+  })
+  const chunks = await turn(adapter, { ...reuseOptions, tools: [marker] })
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  assert.equal(chunks.at(-1).replayState?.response.antigravityTurn, undefined)
+})
+
 test('an ACP timeout during DSH tool execution replays the recorded result once', { timeout: 5000 }, async t => {
   const expire = Promise.withResolvers()
   const prompts = []
@@ -1024,14 +1098,90 @@ for (const [variant, broadcast, reuse] of [
   })
 }
 
-test('an idle rebuild delegates excess history to DSH, then sends its checkpoint with the current question and image', async t => {
-  const requests = []
-  const oldAnswer = '早先的实验结果。'.repeat(10_000)
+test('session metadata and history references retain original DSH indices across actual tool handoff', async t => {
+  let server, prompts = 0, read, sent
   const adapter = registerFixture(t, {
+    systemAppend: true,
     async onSessionNew({ mcpServers }) {
-      if (mcpServers.length) await discoverTools(mcpServers[0])
+      if ((server = mcpServers[0])) await discoverTools(server)
+    },
+    async onPrompt({ prompt, sessionId }, peer) {
+      prompts++
+      sent = promptBytes(prompt)
+      const request = { name: 'dsh_history_read', arguments: { itemId: 'H4' } }
+      const toolCall = { name: 'call_mcp_tool', toolCallId: 'lookup', args: { ServerName: server.name, ToolName: request.name } }
+      const granted = await peer.request('session/request_permission', { sessionId, toolCall, options: [{ kind: 'allow_once', optionId: 'once' }] })
+      assert.equal(granted.outcome.optionId, 'once')
+      const missing = await mcpPost(server, 'tools/call', { ...request, arguments: { itemId: 'H1' } })
+      assert.ok((await missing.json()).error)
+      const page = await mcpPost(server, 'tools/call', request)
+      read = JSON.parse((await page.json()).result.content[0].text)
+      const tool = await mcpPost(server, 'tools/call', { name: marker.name, arguments: { position: 8 } })
+      assert.equal((await tool.json()).result.content[0].text, 'new result')
+    },
+  })
+  const prior = 'old'.repeat(46_000)
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: 's'.repeat(104_000) }] }, firstUser,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call1', name: marker.name, arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call1', content: [{ type: 'text', text: prior }] },
+  ]
+  const options = { ...reuseOptions, tools: [marker] }
+  const a = settledAssistant(await turn(adapter, { ...options, messages }))
+  assert.equal(read.text, prior.slice(0, 4000))
+  assert.ok(sent < 64_000)
+  const [block] = a.content
+  assert.equal(block.name, marker.name)
+  const result = { role: 'tool', toolCallId: block.id, content: [{ type: 'text', text: 'new result' }] }
+  const reply = await turn(adapter, { ...options, messages: [...messages, a, result] })
+  assert.equal(reply.at(-1).reason.kind, 'stop')
+  assert.equal(prompts, 1)
+})
+
+for (const reject of [false, true]) test(`session-level instructions negotiate once with fallback=${reject}`, async t => {
+  const sessions = [], prompts = []
+  const adapter = registerFixture(t, {
+    systemAppend: true,
+    async onSessionNew(params) {
+      if (!params.mcpServers.length) return
+      sessions.push(params)
+      if (reject && params._meta) throw Object.assign(new Error('unsupported metadata'), { rpcCode: -32602 })
+      await discoverTools(params.mcpServers[0])
     },
     onPrompt({ sessionId, prompt }, peer) {
+      prompts.push(prompt.map(block => block.text).join('\n'))
+      for (const sessionUpdate of ['compaction_update', 'compaction_summary_chunk']) {
+        peer.notify('session/update', { sessionId, update: { sessionUpdate, content: { type: 'text', text: 'internal summary' } } })
+      }
+    },
+  })
+  const messages = [{ role: 'system', content: [{ type: 'text', text: 'trusted head' }] }, firstUser]
+  const options = { ...reuseOptions, tools: [marker] }
+  const answer = settledAssistant(await turn(adapter, { ...options, messages }))
+  await turn(adapter, { ...options, messages: [...messages, answer, followup] })
+  assert.equal(sessions.length, reject ? 2 : 1)
+  const { antigravity } = sessions[0]._meta
+  assert.equal(antigravity.systemPrompt.append, 'Answer briefly.\ntrusted head')
+  assert.deepEqual(antigravity.eagerMcpServers, [sessions[0].mcpServers[0].name])
+  if (reject) assert.equal(sessions[1]._meta, undefined)
+  assert.equal(prompts.length, 2)
+  assert.equal(prompts[0].includes('trusted head'), reject)
+  assert.equal(prompts[0].includes('Answer briefly.'), reject)
+  assert.match(prompts[0], /heliotrope/)
+  assert.doesNotMatch(prompts[1], /trusted head|Answer briefly|heliotrope/)
+  assert.deepEqual(answer.content, [{ type: 'text', text: 'OK' }])
+})
+
+test('an idle rebuild indexes excess history, retains the current question and image and continues from the full DSH receipt', async t => {
+  const requests = []
+  const oldAnswer = '早先的实验结果。'.repeat(10_000)
+  let endpoint
+  const pages = []
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      if ((endpoint = mcpServers[0])) await discoverTools(endpoint)
+    },
+    async onPrompt({ sessionId, prompt }, peer) {
       requests.push({ prompt, peer, text: prompt.filter(block => block.type === 'text').map(block => block.text).join('\n') })
       if (requests.length === 1) {
         peer.notify('session/update', { sessionId, update: {
@@ -1039,6 +1189,12 @@ test('an idle rebuild delegates excess history to DSH, then sends its checkpoint
         } })
         return { stopReason: 'end_turn' }
       }
+      const name = 'dsh_history_read'
+      const toolCall = { name: `${endpoint.name}/${name}`, toolCallId: 'ref-' + requests.length }
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'tool_call', ...toolCall } })
+      const response = await mcpPost(endpoint, 'tools/call', { name, arguments: { itemId: 'H3', offset: pages.at(-1)?.nextOffset ?? 0 } })
+      pages.push(JSON.parse((await response.json()).result.content[0].text))
+      peer.notify('session/update', { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, status: 'completed' } })
     },
   }, { async readImageRequest() { return { data: Uint8Array.of(42), mediaType: 'image/png' } } })
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -1052,29 +1208,52 @@ test('an idle rebuild delegates excess history to DSH, then sends its checkpoint
   latest.content.unshift({ type: 'image', attachment: { attachmentId: 'current', name: 'setup.png', mediaType: 'image/png', bytes: 1 } })
   const reminder = { id: 'clock', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Idle time: 28 minutes.' }] }
   const history = [...initial, settledAssistant(first), latest, reminder]
-  await assert.rejects(turn(adapter, { ...options, messages: history }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
+  await assert.rejects(turn(adapter, { ...options, tools: [], messages: history }), { code: 'ANTIGRAVITY_REPLAY_TOO_LARGE' })
   assert.equal(requests.length, 1)
-  const checkpoint = { ...reuseUser('checkpoint', 'Validated DSH summary.'), source: { kind: 'compact-checkpoint' } }
-  const recoveredHistory = [system, checkpoint, latest, reminder]
-  const rebuilt = await turn(adapter, { ...options, messages: recoveredHistory })
+  const rebuilt = await turn(adapter, { ...options, messages: history })
   const cold = requests[1]
   assert.notEqual(cold.peer, requests[0].peer)
   const bytes = Buffer.byteLength(cold.text)
-  assert.ok(bytes <= 192_000, `agy would truncate this ${bytes}-byte prompt at 192000 bytes`)
+  assert.ok(bytes < 64_000)
   for (const required of [options.system, system.content[0].text, latest.content[1].text, reminder.content[0].text,
     'Use the dsh', 'Treat earlier calls and results as history.', 'Answer the latest user message.']) {
     assert.ok(cold.text.includes(required), `missing: ${required}`)
   }
   assert.deepEqual(cold.prompt.filter(block => block.type === 'image'), [{ type: 'image', mimeType: 'image/png', data: 'Kg==' }])
   assert.ok(!cold.text.includes(oldAnswer))
-  assert.match(cold.text, /Validated DSH summary\./)
+  assert.match(cold.text, /dsh_history_read/)
+  assert.match(cold.text, /reference: H3/)
+  assert.equal(pages[0].text, oldAnswer.slice(0, 4000))
 
-  await turn(adapter, { ...options, messages: [...recoveredHistory, settledAssistant(rebuilt, 'a2'), followup] })
+  await turn(adapter, { ...options, messages: [...history, settledAssistant(rebuilt, 'a2'), followup] })
+  assert.equal(pages[1].text, oldAnswer.slice(4000, 8000))
   const warm = requests[2]
   assert.equal(warm.peer, cold.peer)
   assert.ok(warm.text.includes(followup.content[0].text))
   assert.ok(!warm.text.includes(latest.content[1].text) && !warm.text.includes(options.system))
   assert.ok(!warm.prompt.some(block => block.type === 'image'))
+})
+
+test('native compaction receives history but not the live MCP bridge or tool directions', async t => {
+  const prompts = []
+  const serverCounts = []
+  const adapter = registerFixture(t, {
+    async onSessionNew({ mcpServers }) {
+      serverCounts.push(mcpServers.length)
+      if (mcpServers.length) await discoverTools(mcpServers[0])
+    },
+    onPrompt({ prompt }) { prompts.push(prompt.map(block => block.text).join('\n')) },
+  })
+  const messages = [question, { role: 'assistant', content: [{ type: 'tool-call', id: 'old', name: marker.name, arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'old', content: [{ type: 'text', text: 'historical data' }] },
+    reuseUser('summary', 'Summarize this range without calling tools.')]
+  const result = await turn(adapter, { ...reuseOptions, purpose: 'compaction', tools: [marker], messages })
+  assert.equal(result.at(-1).reason.kind, 'stop')
+  assert.deepEqual(serverCounts, [0, 0])
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0], /historical data/)
+  assert.match(prompts[0], /Summarize this range/)
+  assert.doesNotMatch(prompts[0], /make one MCP request/)
 })
 
 test('oversized tool results request native recovery only for ordinary session calls', async t => {
