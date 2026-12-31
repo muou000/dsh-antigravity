@@ -8,7 +8,7 @@
 
 ## 安装和使用
 
-1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。本版兼容 DSH `0.3.x`，已用 `agy 1.5.25` 验证 ACP 模型发现。
+1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。本版面向 DSH `0.4.x`（从 `0.4.0-rc.2` 起），已用 `agy 1.5.25` 验证 ACP 模型发现。
 2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型与子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
 3. 打开 **设置 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
 4. 在 DSH 对话的模型选择器中选择 **Antigravity** 及所需模型。对话可使用当前 DSH 会话提供的 MCP 工具和允许加载的 Skill。
@@ -40,6 +40,10 @@ Windows 上的 WSL 共享工作区由 Windows 版 `agy` 提供模型服务。插
 ## 图片
 
 例如在 DSH 对话中请求「使用 Antigravity 子代理生成一张猫咪图片。给子代理的完整任务是：`生图：一只坐在窗边的橘猫。`」。子代理也可以接收 `/image a ginger cat by a window`。明确的生图任务使用隔离临时工作目录运行官方生图 Agent，生成结果保存为 DSH 附件。实际能力和额度取决于当前 CLI 和账号。
+
+## 3.0.0 升级说明
+
+已在 DSH `0.4.0-rc.2` 和 `0.4.1-alpha.1` 上验证模型与子代理注册、Typert 远程调用和 Router 集成。子代理不再声明已移除的 `outputSchema` 能力。仍使用 DSH `0.3.x` 的用户请安装 `@muou000/dsh-antigravity@2.3.0`。
 
 ## 2.3.0 升级说明
 

@@ -127,7 +127,7 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
   return {
     name: AGENT_NAME,
     inheritsParentContext: false,
-    capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true },
+    capabilities: { agentOptions: false, agentPreset: false, depthLimit: true },
     async start(request) {
       const parentDepth = Math.max(request.parent?.options?.subagentDepth ?? 0, request.parent?.session?.header?.delegationDepth ?? 0)
       if (request.maxDepth !== undefined && parentDepth >= request.maxDepth) {

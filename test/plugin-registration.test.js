@@ -224,7 +224,7 @@ test('apply registers the main model and isolated ACP subagent, and discovers mo
   assert.equal(Config({ persistNativeSessions: false }).persistNativeSessions, false)
   assert.deepEqual(f.events, ['register:llm', 'register:antigravity', 'remote'])
   assert.equal(f.agent.inheritsParentContext, false)
-  assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true })
+  assert.deepEqual(f.agent.capabilities, { agentOptions: false, agentPreset: false, depthLimit: true })
   assert.deepEqual(f.agy.launches.map(({ argv }) => normalizedAgyArgs(argv)), [['agy', 'acp']])
   assert.deepEqual(messages(discovery, 'session/new').map(message => message.params), [{ cwd: process.cwd(), mcpServers: [] }])
   assert.equal(prompt(discovery).length, 0)
