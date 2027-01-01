@@ -1,6 +1,6 @@
 {
   "name": "@muou000/dsh-antigravity",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Google Antigravity ACP models and subagent for DeepSeek Harness",
   "type": "module",
   "exports": {
@@ -69,6 +69,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     },

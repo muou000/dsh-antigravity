@@ -38,7 +38,7 @@ async function newSession(client, cwd, signal) {
   } catch (error) {
     signal.throwIfAborted()
     if (isAuthError(error)) {
-      throw publicError('AUTH', 'Antigravity requires sign-in in Settings → Antigravity.')
+      throw publicError('AUTH', 'Antigravity requires sign-in. Open Plugins → Antigravity models and subagent.')
     }
     throw publicError('ACP_SESSION_FAILED', 'Could not open an Antigravity ACP session. Check the CLI and sign-in status.')
   }
@@ -137,7 +137,7 @@ export function createAntigravityAgent(subprocess, attachments, config, lifetime
       const signal = AbortSignal.any([request.signal, lifetime, controller.signal])
       signal.throwIfAborted()
       if (!subagentEnabled(config)) {
-        throw publicError('DISABLED', 'Antigravity subagent is disabled in Settings → Antigravity.')
+        throw publicError('DISABLED', 'Antigravity subagent is disabled. Enable it under Plugins → Antigravity models and subagent.')
       }
       const imageTask = imagePrompt(request.prompt)
       let client, initialized, sessionId, scratch, nativeImages

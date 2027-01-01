@@ -66,11 +66,11 @@ async function checkExtracted() {
   assert.equal(manifest.name, packageName)
   assert.equal(manifest.engines.dsh, '^0.4.0-rc.2 || ^0.4.1-alpha.1')
   assert.equal(manifest.dsh.client.platform, 'web')
-  for (const dependency of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-ui-settings']) {
+  for (const dependency of [
+    '@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-client-ui-plugin-manager', '@deepseek-ai/dsh-client-ui-settings',
+  ]) {
     assert.ok(manifest.dsh.client.inject.includes(dependency), `Missing Client dependency: ${dependency}`)
   }
-  assert.ok(!manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings-plugins'),
-    'The independent settings page must not depend on the built-in plugins section')
   const patch = readFileSync(packedFile(resolve(scriptDir, manifest.dsh.bundle.patch)), 'utf8')
   assert.match(patch, /^\s*-\s+insert:[ \t]*$/m)
   const bundleRows = patch.split(/^[ \t]*-[ \t]+id:[ \t]*/m).slice(1)
@@ -206,7 +206,7 @@ async function checkExtracted() {
     clientCtx.provide('locale', { register() {}, bind: () => key => key })
     clientCtx.provide('slots', {
       inject(slot, register) {
-        assert.equal(slot, 'settings.section')
+        assert.equal(slot, 'plugins.bundle.config')
         register()
       },
       register(options) { page = options },
@@ -214,7 +214,7 @@ async function checkExtracted() {
     await clientCtx.plugin(TypertRegistry)
     await clientCtx.plugin(clientGateway)
     const clientFiber = await clientCtx.plugin(client)
-    assert.deepEqual([page?.name, page?.id], ['settings.section', 'antigravity'])
+    assert.deepEqual([page?.name, page?.key], ['plugins.bundle.config', packageName])
     for (const { namespace, method } of TYPERT.invocations) {
       assert.equal(typeof clientCtx.get(`remote.${namespace}`)?.[method], 'function',
         `Client did not mount ${namespace}/${method}`)

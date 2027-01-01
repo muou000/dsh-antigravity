@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity models and subagent",
-    "description": "Choose Antigravity in a DSH conversation or delegate a separate task through the official Google Antigravity CLI's ACP interface. Sign in, see shared quotas and connection diagnostics, and manage available models in Settings."
+    "description": "Choose Antigravity in a DSH conversation or delegate a separate task through the official Google Antigravity CLI's ACP interface. Sign in, check shared quotas and connection diagnostics, and manage models and the subagent on the plugin details page."
   }
 }

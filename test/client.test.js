@@ -130,20 +130,19 @@ async function mount(t, { api = {}, settings = {}, inspectMount, watchSettings, 
     },
     slots: {
       inject(slot, register) {
-        assert.equal(slot, 'settings.section')
+        assert.equal(slot, 'plugins.bundle.config')
         register()
       },
       register(options, fn) {
-        assert.equal(options.name, 'settings.section')
+        assert.equal(options.name, 'plugins.bundle.config')
+        assert.equal(options.key, '@muou000/dsh-antigravity')
         events.push('register')
         entry = { options, fn }
       },
     },
   }
   await plugin.apply(context)
-  assert.equal(entry.options.id, 'antigravity')
-  assert.equal(entry.options.label(), 'Antigravity')
-  const parent = component(entry.fn, { ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
+  const parent = component(entry.fn, { view: 'page', ...entry.options.inject(), t: context.locale.bind(entry.options.locale) })
   t.after(() => parent.close())
   return { events, inject: plugin.inject, dynamicInject, text: dictionary, page: parent.render,
     sections: () => elements(parent.render(), e => typeof e.type === 'function').map(e => e.type.name),
@@ -156,7 +155,7 @@ async function mount(t, { api = {}, settings = {}, inspectMount, watchSettings, 
   }
 }
 
-test('shows login, quota and model switches without per-model capacity on the Antigravity settings page', async t => {
+test('shows login, quota and model switches without per-model capacity on the Antigravity plugin page', async t => {
   const legacy = {
     executable: 'legacy-agy', cwd: 'legacy-workspace', model: 'legacy-model', authMethod: 'legacy-auth',
     requestTimeoutMs: 123456, shutdownGraceMs: 1234, contextWindows: { a: 123, c: 456, 'legacy-override-only': 789 },
@@ -269,7 +268,7 @@ test('persists the Antigravity subagent switch in the Host-provided settings nam
   assert.equal(profile.subagentEnabled, false)
 })
 
-test('awaits remote mount before binding or registering the settings page', async t => {
+test('awaits remote mount before binding or registering the plugin configuration', async t => {
   const { events } = await mount(t)
   assert.equal(events[0], 'mount', 'await $mount before binding the remote or exposing the page')
   assert.ok(events.includes('bind') && events.includes('register'))
@@ -302,8 +301,8 @@ test('activates, unloads and remounts its own namespace through the Client Gatew
   for (let attempt = 1; attempt <= 2; attempt++) {
     assert.equal(ctx.get('remote.antigravity'), undefined)
     const fiber = await ctx.plugin(plugin)
-    assert.deepEqual(registrations.slice(attempt - 1).map(item => [item.name, item.id]), [
-      ['settings.section', 'antigravity'],
+    assert.deepEqual(registrations.slice(attempt - 1).map(item => [item.name, item.key]), [
+      ['plugins.bundle.config', '@muou000/dsh-antigravity'],
     ])
     assert.equal(typeof ctx.get('remote.antigravity').models, 'function')
     assert.equal(typeof ctx.get('remote.antigravity').status, 'function')
@@ -668,7 +667,7 @@ test('closing before begin settles immediately cancels the client-generated atte
   await pending
 })
 
-test('leaving the settings page clears an unfinished login and returning starts a fresh attempt', async t => {
+test('leaving the plugin page clears an unfinished login and returning starts a fresh attempt', async t => {
   for (const language of ['en', 'zh']) {
     const begin = Promise.withResolvers()
     const ids = [], cancelled = []

@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useId, useRef, useState } = require('react')
     const { z } = require('zod')
     const packageName = '@muou000/dsh-antigravity'
-    const slot = 'settings.section'
+    const slot = 'plugins.bundle.config'
     const locale = 'antigravity.settings'
     const codec = (name, schema) => ({
       mode: 'strict', typeSymbol: `${packageName}#${name}`, create: () => schema,
@@ -54,7 +54,7 @@ window.__ModuleLoader__.load({
       en: {
         account: 'Google account', accountHelp: 'Sign in to authorize Antigravity on this host.',
         login: 'Sign in with Google', starting: 'Opening Google sign-in…',
-        loginStay: 'Keep this settings page open until sign-in finishes. If you switch sections or close settings before it finishes, start sign-in again when you return.',
+        loginStay: 'Keep this plugin page open until sign-in finishes. If you leave, you’ll need to start sign-in again.',
         paste: 'Authorization code or full callback URL', open: 'Browser didn’t open? Open Google sign-in',
         submit: 'Finish sign-in', submitting: 'Finishing sign-in…', cancel: 'Cancel', signedIn: 'Signed in to Antigravity.', signInAgain: 'Sign in again',
         beginFailed: 'Could not start sign-in. Try again.', agyUnavailable: 'Could not start agy. Check that agy is on the DSH Host PATH.',
@@ -88,13 +88,13 @@ window.__ModuleLoader__.load({
         refreshFailed: 'Could not refresh the model list. Showing the last loaded list.',
         readOnly: 'Model settings are read-only in this profile.', settingsFailed: 'Could not read model settings. Refresh to try again.',
         saveFailed: 'Could not save this switch. Refresh and try again.', saving: 'Saving…',
-        nav: 'Antigravity', pageTitle: 'Antigravity settings',
+        pageTitle: 'Antigravity settings',
         agentTipBefore: 'Select Antigravity in the conversation model picker to chat directly. To delegate a separate task, ask “Use the Antigravity subagent to summarize the attached notes in three bullets.” You can also ask DSH to call ', agentTipAfter: '.',
       },
       zh: {
         account: 'Google 账号', accountHelp: '通过 Google 为此主机上的 Antigravity 授权。',
         login: '使用 Google 登录', starting: '正在打开 Google 登录页面…',
-        loginStay: '登录期间请保留此设置页；切换到其他设置项或关闭设置会结束当前登录流程，未完成时需重新开始。',
+        loginStay: '登录完成前请保持此插件详情页打开。中途离开后，需重新开始登录。',
         paste: '授权码或完整回调地址', open: '浏览器未自动打开？打开 Google 登录页面',
         submit: '完成登录', submitting: '正在完成登录…', cancel: '取消', signedIn: '已登录 Antigravity。', signInAgain: '重新登录',
         beginFailed: '无法启动登录，请重试。', agyUnavailable: '无法启动 agy。请确认 DSH Host 能通过 PATH 找到 agy。',
@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
         refreshFailed: '模型列表刷新失败，当前显示上次加载的结果。',
         readOnly: '当前配置中的模型设置为只读。', settingsFailed: '无法读取模型设置，请刷新后重试。',
         saveFailed: '未能保存此开关，请刷新后重试。', saving: '正在保存…',
-        nav: 'Antigravity', pageTitle: 'Antigravity 设置',
+        pageTitle: 'Antigravity 设置',
         agentTipBefore: '在对话模型选择器中选择 Antigravity 即可直接对话。需要单独委派任务时，可以说「用 Antigravity 子代理把附件中的笔记总结成三条要点。」也可以让 DSH 调用 ', agentTipAfter: '。',
       },
     }
@@ -847,10 +847,9 @@ window.__ModuleLoader__.load({
         // the namespace on the parent would prevent the mount from ever running.
         await ctx.remote.$mount(contribution)
         await ctx.inject(['remote.antigravity'], namespaceCtx => {
-          const t = namespaceCtx.locale.bind(locale)
           const ops = bindOperations(namespaceCtx)
           namespaceCtx.slots.inject(slot, () => namespaceCtx.slots.register({
-            name: slot, id: 'antigravity', order: 20, label: () => t('nav'), locale,
+            name: slot, key: packageName, locale,
             inject: () => ({ ops }),
           }, SettingsPage))
         }).await()

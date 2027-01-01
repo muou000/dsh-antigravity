@@ -388,7 +388,7 @@ async function discoverModels(subprocess, cwd, signal) {
       signal.throwIfAborted()
       const failure = asLlmError(acpError)
       if (failure.code === 'AUTH') throw failure
-      throw new LlmError('Could not discover Antigravity models via ACP or agy models. Check Settings → Antigravity.', 'DISCOVERY_FAILED')
+      throw new LlmError('Could not discover Antigravity models via ACP or agy models. Check diagnostics under Plugins → Antigravity models and subagent.', 'DISCOVERY_FAILED')
     }
   }
 }
@@ -438,7 +438,7 @@ function failureCode(error) {
 function asLlmError(error, prefix = 'Antigravity ACP request failed') {
   if (error instanceof LlmError) return error
   if (error?.code === 'ACP_AUTH_REQUIRED') {
-    return new LlmError('Antigravity requires sign-in. Open Settings → Antigravity, then retry.', 'AUTH')
+    return new LlmError('Antigravity requires sign-in. Open Plugins → Antigravity models and subagent, then retry.', 'AUTH')
   }
   const message = `${prefix}: ${String(error?.message ?? error)}`
   return new LlmError(message, failureCode(error))
@@ -749,7 +749,7 @@ class AntigravityAdapter extends LlmAdapter {
     )
     const disabledModels = disabledModelIds(this.config)
     if (disabledModels.has(model) || disabledModels.has(info?.id)) {
-      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled in Settings → Antigravity.`, 'MODEL_DISABLED')
+      throw new LlmError(`Antigravity model ${info?.id ?? model} is disabled. Enable it under Plugins → Antigravity models and subagent.`, 'MODEL_DISABLED')
     }
     return info
   }

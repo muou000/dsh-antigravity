@@ -10,7 +10,7 @@
 
 1. 在运行 DSH Host 的机器上安装 [Antigravity CLI](https://antigravity.google/docs/install?tab=cli)，确保 Host 的 `PATH` 可找到 `agy`。本版面向 DSH `0.4.x`（从 `0.4.0-rc.2` 起），已用 `agy 1.5.25` 验证 ACP 模型发现。
 2. 在 DSH 的 **插件 → 添加插件** 中输入 `@muou000/dsh-antigravity`，安装并启用 **Antigravity 模型与子代理**。也可运行 `dsh plugin add @muou000/dsh-antigravity`，非默认 profile 可使用 `dsh plugin --profile <profile> add`。桌面端更新后请完整退出并重启 DSH。
-3. 打开 **设置 → Antigravity**。可选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
+3. 打开 **插件 → Antigravity 模型与子代理**，在详情页选择 **使用 Google 登录**，完成浏览器授权后粘贴授权码或回调链接。已经在 CLI 登录的用户可直接使用同一凭据。
 4. 在 DSH 对话的模型选择器中选择 **Antigravity** 及所需模型。对话可使用当前 DSH 会话提供的 MCP 工具和允许加载的 Skill。
 5. 需要单独委派任务时，可以让 DSH 调用 `antigravity_agent`，例如「用 Antigravity 子代理检查这个项目的测试结构」。
 
@@ -29,6 +29,8 @@
 Windows 上的 WSL 共享工作区由 Windows 版 `agy` 提供模型服务。插件从 Windows 本地目录启动 `agy` 以复用主机登录，并将 WSL 共享路径作为 ACP 会话的工作目录。
 
 ## 设置
+
+从 3.1.0 起，登录、共享额度、连接诊断、子代理开关和模型列表都在 **插件 → Antigravity 模型与子代理** 的详情页中。全局设置不再单列 Antigravity，已有配置继续生效。
 
 - **原生会话缓存**：插件配置 `persistNativeSessions` 默认为 `true`。可恢复的 `agy` 会话在当前 DSH 配置目录的 `data/dsh-antigravity/native` 下分目录保存，可能包含对话和工具结果。SQLite 游标只记录校验信息和引用索引。最多保留 32 个已正常关闭的快照，访问缓存时清理空闲超过 7 天的快照。关闭此选项后，新请求只使用内存复用和临时目录。
 - **连接诊断**显示 `agy` 是否可用、CLI 版本和模型目录来源。目录优先使用 ACP 会话宣布的模型，回退列表仅用于管理显示，运行时仍检查 ACP 实际给出的模型。
